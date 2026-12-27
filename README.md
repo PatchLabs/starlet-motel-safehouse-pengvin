@@ -12,7 +12,7 @@ scratch. The original mod is credited as the concept and behavior reference; gam
 (door names, group-name candidates) observed in its public release are used only as identifiers
 to query the game, never as code.
 
-## Status: v0.1.0 — discovery/probe build
+## Status: v0.2.0 — discovery/probe build
 
 The package runs and probes the game world; the restore tables (IPL names, entity sets, bed and
 wardrobe spots) are still being filled from data discovery:
@@ -38,8 +38,23 @@ Data discovery so far (offline, from the game files and a decrypted save):
 - Story/ambient names: gameshape `ambientinteraction_starletmotel`, conditions
   `IsInsidePrtGellhornMotel(Estate)`, reception leaflets (`GellhornMotelReception*Leaflet`),
   ped paths `lo_int1_01_starlet_motel_cat_*`.
-- Still needed from the in-game probe: interior ids, entity-set ids + dirty/clean states, door
-  handles, boarded/restored IPL names, group members, bed/wardrobe spots.
+- Still needed from the in-game probe: entity-set ids + dirty/clean states, door handles,
+  boarded/restored IPL names, group members, bed/wardrobe spots.
+
+First in-game probe (v0.1.0, player ~60 m outside so nothing streamed in) already fixed the
+interior ids:
+
+| interior id | where probed | meaning |
+|---|---|---|
+| `222977` | building centre (-5350, 3478) | main motel interior |
+| `428545` | both flag=01 door spots | **room 06 / reception interior** (the safehouse room) |
+| `374273` | spot1 (-5362.8, 3482.7) | a side/upper interior |
+| `275969` | spot6/7 (-5274, 3532) | pool / back lot |
+
+Doors returned empty handles only because the door entities were not streamed at that distance;
+v0.2.0 rescans entity sets and doors as each interior becomes ready, so standing at the room-06
+door is enough. The estate/property GUID unlock state (`MISC::_GET_IS_UNLOCKED_FOR_GUID`) and the
+IPL-name candidates are probed too.
 
 Once the probe data is in, the restore path activates: boards/tape IPLs off, restored motel IPLs
 on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign
@@ -58,7 +73,7 @@ Or manually: copy `starlet-motel/mod.toml`, `libstarlet_motel.so` (from `target/
 `starlet-motel/scripts/` into `~/.local/share/PengVIn/mods/starlet-motel/`.
 
 Start the game, load a **post-Chapter-2 save**, and walk to the Starlet Motel (Port Gellhorn,
-approximately X -5354, Y 3462 — the probe log calibrates the exact spot). VISE logs the mod's
+building centre ≈ X -5350, Y 3478 — the verified estate centre). VISE logs the mod's
 lines (`Starlet Motel: ...`); in the probe build they are discovery output.
 
 ## Controls
