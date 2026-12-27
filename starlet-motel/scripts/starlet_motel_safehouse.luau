@@ -1,6 +1,6 @@
 -- Starlet Motel safehouse — v0.4.2 (restore build)
 --
--- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
+-- An independent PengVIn/VISE implementation:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
 -- safehouse. This script aims to restore the motel (boards and tape off, pool, reception,
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
