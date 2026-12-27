@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.2.0 (probe build)
+-- Starlet Motel safehouse — v0.3.0 (probe build)
 --
 -- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -6,7 +6,7 @@
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
 -- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
 --
--- v0.2.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
+-- v0.3.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
 -- (by the names the game uses: "room 06", "reception adjacent door") and tests IPL-name
 -- candidates, logging everything so the restore tables below can be filled in. Walk to the
 -- motel with a post-Chapter-2 save loaded and send the VISE log lines.
@@ -83,27 +83,36 @@ local blipId, rollback, dropPrompts
 -- Ctrl+Shift+F7 toggles the mod; Ctrl+Shift+F12 turns it off for the session (the original
 -- turns it off until the next save load; VISE has no load event yet, so it stays off until
 -- the game restarts — same removal flow: turn off, save, quit, remove).
-local VK_F7, VK_F12, VK_LCTRL, VK_RCTRL, VK_LSHIFT, VK_RSHIFT = 0x76, 0x7B, 0xA2, 0xA3, 0xA0, 0xA1
+local VK_F7, VK_F8, VK_F12, VK_LCTRL, VK_RCTRL, VK_LSHIFT, VK_RSHIFT = 0x76, 0x77, 0x7B, 0xA2, 0xA3, 0xA0, 0xA1
 local function keyDown(vk)
     local ok, v = pcall(vise.input.is_key_down, vk)
     return ok and v == true
 end
 local function ctrlShift() return (keyDown(VK_LCTRL) or keyDown(VK_RCTRL)) and (keyDown(VK_LSHIFT) or keyDown(VK_RSHIFT)) end
-local prevF7, prevF12 = false, false
+-- F8 (no modifier) queues a manual re-probe at the player's CURRENT position, so you can stand
+-- right at the room-06 door and re-run discovery up close (the auto-probe fires at the too-far
+-- autosave spawn). Consumed by the main tick.
+local pendingProbe = false
+local prevF7, prevF8, prevF12 = false, false, false
 local function checkKeys()
     local f7 = ctrlShift() and keyDown(VK_F7)
+    local f8 = keyDown(VK_F8)
     local f12 = ctrlShift() and keyDown(VK_F12)
     if f7 and not prevF7 then
         ENABLED = not ENABLED
         say(ENABLED and "toggled ON (Ctrl+Shift+F7)" or "toggled OFF (Ctrl+Shift+F7)")
         if not ENABLED and rollback then rollback() end
     end
+    if f8 and not prevF8 then
+        pendingProbe = true
+        say("F8: manual re-probe queued — runs at your current spot next tick. Stand at the room 06 door.")
+    end
     if f12 and not prevF12 then
         ENABLED = false
         say("turned OFF for this session (Ctrl+Shift+F12). Save now, then the mod can be removed.")
         if rollback then rollback() end
     end
-    prevF7, prevF12 = f7, f12
+    prevF7, prevF8, prevF12 = f7, f8, f12
 end
 
 -- ---------- discovery state ----------
@@ -225,6 +234,40 @@ local function probeUnlocks()
         local unlocked, err = call("MISC::_GET_IS_UNLOCKED_FOR_GUID", "u64->b", g[2])
         say(string.format("probe unlock %s 0x%08X: %s", g[1], g[2], err and tostring(err) or tostring(unlocked)))
     end
+end
+
+-- Dump the entities physically near a point so we can see the boarded-up props/doors and their
+-- model hashes. ENTITY::_GET_ENTITIES_NEAR_POINT is confirmed (natives.tsv) as 5 params / ret i32,
+-- and Vector3 counts as 3 params (verified via GET_CLOSEST_OBJECT_OF_TYPE=7). So the only two
+-- arity-correct marshals are (v3, f32, buf) and (f32, f32, f32, f32, buf) — both write entity
+-- handles (u64) into buf and return the count. Trying a 6-value marshal would mismatch the native's
+-- 5-param ABI and risk a crash, so only these two safe variants are attempted.
+local ENT_CAP = 128
+local function enumEntities(x, y, z, radius, tag)
+    local NP = "ENTITY::_GET_ENTITIES_NEAR_POINT"
+    local tried = {
+        { "v3,f32,buf->i32",          function(b) return vise.native.call(NP, "v3,f32,buf->i32", x, y, z, radius, b) end },
+        { "f32,f32,f32,f32,buf->i32", function(b) return vise.native.call(NP, "f32,f32,f32,f32,buf->i32", x, y, z, radius, b) end },
+    }
+    for _, a in ipairs(tried) do
+        local buf = buffer.create(8 * ENT_CAP)
+        local ok, ret = pcall(a[2], buf)
+        local n = ok and tonumber(ret) or nil
+        if n and n > 0 then
+            local shown = math.min(n, ENT_CAP)
+            say(string.format("probe entities @%s: '%s' -> %d entities (showing %d)", tag, a[1], n, shown))
+            for i = 0, math.min(shown, 40) - 1 do
+                local h = readu64(buf, i * 8)
+                local model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
+                say(string.format("  ent[%d] handle %s model %s", i, hex(h), model and hex(model) or "?"))
+            end
+            return n
+        else
+            say(string.format("probe entities @%s: '%s' -> %s", tag, a[1],
+                ok and tostring(ret) or ("err: " .. tostring(ret))))
+        end
+    end
+    return 0
 end
 
 -- ---------- restore ----------
@@ -426,9 +469,34 @@ local function keepPrompts()
     end
 end
 
+-- ---------- probe runner ----------
+-- Extracted so it can fire automatically on approach AND be re-run manually (F8) while the
+-- player stands right at the room-06 door (the autosave spawn is ~97 m out — too far for door
+-- props / boards to stream in, so the auto-probe at spawn sees nothing).
+local function runProbe(x, y, z)
+    say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
+    -- where the player actually stands (door, reception, parking) is the most informative spot
+    noteInterior(probeInteriorAt(x, y, z, "player"))
+    noteInterior(probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel"))
+    for i, p in ipairs(SPOTS) do
+        noteInterior(probeInteriorAt(p[1], p[2], p[3], "spot" .. i))
+    end
+    probeDoors()
+    probeIpls()
+    probeGroups()
+    probeUnlocks()
+    -- dump the boarded props/doors around the player and the two door spots (find the boards)
+    enumEntities(x, y, z, 50.0, "player")
+    enumEntities(SPOTS[2][1], SPOTS[2][2], SPOTS[2][3], 30.0, "door1")
+    enumEntities(SPOTS[3][1], SPOTS[3][2], SPOTS[3][3], 30.0, "door2")
+    local n = 0
+    for _ in pairs(discovered) do n += 1 end
+    say(string.format("probe: %d interior(s) discovered. Stand at the room 06 door and press F8 to re-probe up close.", n))
+end
+
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.2.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.3.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
@@ -445,6 +513,14 @@ vise.on_tick(function(dt: number)
     readSave()
     local x, y, z = myPos()
     if not x then return end
+    if pendingProbe then
+        pendingProbe = false
+        if PROBE then
+            runProbe(x, y, z)
+        else
+            say("F8 ignored: this is the restore build (probe off).")
+        end
+    end
     local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
     local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
     if not near then
@@ -461,20 +537,7 @@ vise.on_tick(function(dt: number)
     tick = 0
     if PROBE and not probed then
         probed = true
-        say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
-        -- where the player actually stands (door, reception, parking) is the most informative spot
-        noteInterior(probeInteriorAt(x, y, z, "player"))
-        noteInterior(probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel"))
-        for i, p in ipairs(SPOTS) do
-            noteInterior(probeInteriorAt(p[1], p[2], p[3], "spot" .. i))
-        end
-        probeDoors()
-        probeIpls()
-        probeGroups()
-        probeUnlocks()
-        local n = 0
-        for _ in pairs(discovered) do n += 1 end
-        say(string.format("probe: %d interior(s) discovered. Stand at the room 06 door so they load — entity sets are scanned as each becomes ready.", n))
+        runProbe(x, y, z)
     end
     if PROBE then scanReadySets() end
     restore()
