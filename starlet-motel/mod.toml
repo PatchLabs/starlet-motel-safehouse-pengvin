@@ -1,7 +1,7 @@
 name = "Starlet Motel Safehouse"
 version = "0.4.2"
 author = "PatchLabs"
-description = "Restores the Starlet Motel after Chapter 2 and gives room 06 back as a safehouse for Jason and Lucia. Script side via VISE."
+description = "Restores the Starlet Motel after Chapter 2 and gives room 06 back as a safehouse for Jason and Lucia. Script side via VISE; pair with the repo's tools/Own-StarletMotel.py to give room 06 back to a story save."
 library = "libstarlet_motel.so"
 requires = ["vise"]
-enabled = true
+enabled = false
