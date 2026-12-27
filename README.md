@@ -41,8 +41,7 @@ Data discovery so far (offline, from the game files and a decrypted save):
 - Still needed from the in-game probe: entity-set ids + dirty/clean states, door handles,
   boarded/restored IPL names, group members, bed/wardrobe spots.
 
-First in-game probe (v0.1.0, player ~60 m outside so nothing streamed in) already fixed the
-interior ids:
+The first two in-game probe runs fixed the interior ids and the ownership state:
 
 | interior id | where probed | meaning |
 |---|---|---|
@@ -51,15 +50,23 @@ interior ids:
 | `374273` | spot1 (-5362.8, 3482.7) | a side/upper interior |
 | `275969` | spot6/7 (-5274, 3532) | pool / back lot |
 
-Doors returned empty handles only because the door entities were not streamed at that distance;
-v0.2.0 rescans entity sets and doors as each interior becomes ready, so standing at the room-06
-door is enough. The estate/property GUID unlock state (`MISC::_GET_IS_UNLOCKED_FOR_GUID`) and the
-IPL-name candidates are probed too.
+v0.2.0 (run standing ~97 m out) confirmed: interior `428545` streams in (`ready=true`), and the
+estate/property GUIDs read **unowned** live (`MISC::_GET_IS_UNLOCKED_FOR_GUID` → estate `0x25dab739`
+false, property `0x2bfc1c7d` false) — the lost-safehouse state. It also showed the script-side
+restore data can't be guessed: the door-name candidates returned no handle (the player was too far
+for the door *props* to stream, and/or the game's door names differ), `_IS_INTERIOR_ENTITY_SET_VALID`
+by index found nothing (entity sets are keyed by **hash**, as the Jason's House mod uses), and none
+of the guessed IPL names were active. Getting those needs in-game enumeration
+(`ENTITY::_GET_ENTITIES_NEAR_POINT`, `MISC::_GET_ALL_ESTATES`, …) or the RPF name list.
 
-Once the probe data is in, the restore path activates: boards/tape IPLs off, restored motel IPLs
-on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign
-always lit, safehouse map icon, bed (sleep +8 h) and wardrobe (3 outfits per character, kept in
-the story save) — the same feature set the original documents.
+**Ownership route (built).** The save-ownership tool `tools/Own-StarletMotel.py` flips the estate
+flag and adds the property to the inventory, so the game treats the motel as an owned safehouse —
+the same mechanism the Jason's House tool uses. See [Own-StarletMotel](#own-starletmotel) below.
+
+Once the probe/enumeration data is in, the visual restore completes: boards/tape off, restored motel
+IPLs on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign
+always lit — on top of the safehouse function (map icon, bed/sleep +8 h, wardrobe 3 outfits) the
+script already provides as a fallback when the property is not owned.
 
 ## Install
 
@@ -94,6 +101,31 @@ and `vise-bridge` — the registration bridge to VISE), so it builds standalone 
 toolchain. The `.so` is only a bridge that tells VISE where `scripts/` is; there is no native
 plugin code (same shape as the Jason's House PengVIn package).
 
+## Own-StarletMotel
+
+`tools/Own-StarletMotel.py` restores the motel in a story save so the game's own safehouse system
+recognises it — the same approach the Jason's House ownership tool uses. It changes exactly two
+things in the save you pick:
+
+1. adds the motel to Lucia's inventory as an owned property (`0x2bfc1c7d` under `property_storage`;
+   the motel has no parking/garage containers, unlike Jason's house), and
+2. flips the motel's estate entry (`0x25dab739`) ownership flag (`0x67d26872`) from 0 to 1.
+
+```sh
+python3 tools/Own-StarletMotel.py            # list your saves, pick one
+python3 tools/Own-StarletMotel.py --yes      # newest save that doesn't own the motel
+```
+
+It is **safe and reversible**: the game must be closed; it backs up every save first
+(`~/Documents/StarletMotel-backups/`), decrypts with `jh-savepack` (using your own
+`game_scarlett_master.exe`), and writes the result as a NEW version (`v<N+1>`) next to the old one —
+delete that folder (or restore the backup) to undo. Adapted from the GPL-3.0 Jason's House tool
+(`tools/LICENSE-GPL-3.0.txt`, `tools/source/` has the `jh-savepack` C source).
+
+> Ownership makes the game treat the motel as your safehouse. Whether it also re-renders the
+> boarded-up exterior is being confirmed in game; the visual restore (boards/tape off, lights,
+> doors, pool) is completed by the script once the probe/enumeration data is filled in.
+
 ## Repo layout
 
 ```
@@ -104,6 +136,9 @@ starlet-motel/
   mod.toml                  PengVIn mod manifest (requires = ["vise"])
   src/lib.rs                17-line bridge (GenericViseMod, NAME = "starlet-motel")
   scripts/starlet_motel_safehouse.luau   the mod: probe + restore + safehouse
+tools/
+  Own-StarletMotel.py       save-ownership tool (estate flag + inventory property)
+  jh-savepack, source/      GPL-3.0 save packer (decrypt/encrypt with your game exe)
 install.sh / uninstall.sh
 ```
 
@@ -111,6 +146,8 @@ install.sh / uninstall.sh
 
 - **sjackp** — original *Checking Out* mod (concept, documented behavior, removal procedure).
 - **VISE** (letilav0) and **PengVIn** — the Linux mod host and Luau runtime this ports through.
+- The **Jason's House** PengVIn mod and its `Own-JasonsHouse` tool — the reference save format,
+  restore pattern and ownership mechanism this ports (GPL-3.0).
 - **vicerpf** (0x000NULL / Ethan Aldrich) and the ViceViewerVI / OpenVI-CE public name lists —
   game-data discovery tooling.
 - Fan-map coordinates for Port Gellhorn from gta6safehouse.com (CC BY 4.0).
