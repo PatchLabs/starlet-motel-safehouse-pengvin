@@ -21,6 +21,22 @@ wardrobe spots) are still being filled from data discovery:
 - an in-game probe script (this one) that logs the motel's interior id, entity sets, doors
   (`room 06`, `reception adjacent door`), map-group readback and IPL-name candidates.
 
+Data discovery so far (offline, from the game files and a decrypted save):
+
+- Motel cell located: `levels.rpf` cell `6641e8c94cb56c67` — zone group `0xD3B6DB7E` covers the
+  motel band (Y 3453–3497, z ≈ 65.7; neighbours `0x38726598`, `0x0E4298A2`). The probe's reference
+  point is calibrated to that z.
+- Map-location entities for the motel (common.rpf location lookup): `CustomEntity34_5468`,
+  `_96780`, `_100355`, `_100387`, `_101773`–`_101787`.
+- The motel is **not** one of the 27 realestate properties (story000.rpf
+  `98b264c880a63667.rpf/01790436cb326308.zmt`) — it is another estate class. The save's estate
+  ledger has 37 GUID entries (flag `0x67d26872`, type column `0x8c060170`); 34 are not realestate
+  properties, so the motel's estate GUID is among those (the 26 `col=2` entries are the likely
+  class). Property/estate hashes are not joaat of guessable names, so the GUID is identified from
+  the in-game estate natives or the story000 estate tables, not by name-guessing.
+- Ped resource path `lo_int1_01_starlet_motel_cat_*` (Lowlands) backs the `lo_int1_01` IPL-name
+  candidates.
+
 Once the probe data is in, the restore path activates: boards/tape IPLs off, restored motel IPLs
 on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign
 always lit, safehouse map icon, bed (sleep +8 h) and wardrobe (3 outfits per character, kept in
