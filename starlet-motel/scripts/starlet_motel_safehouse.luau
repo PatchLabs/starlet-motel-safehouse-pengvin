@@ -106,6 +106,11 @@ local function checkKeys()
     prevF7, prevF12 = f7, f12
 end
 
+-- ---------- discovery state ----------
+local discovered = {}    -- [interiorId] = true — interiors found at the motel spots
+local setsScanned = {}   -- [interiorId] = true — entity sets already scanned
+local unlockedDoors = {} -- [doorName] = true — unlock already sent this session
+
 -- ---------- discovery probes ----------
 local function probeInteriorAt(x, y, z, tag)
     local id, err = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
@@ -154,15 +159,34 @@ local function probeEntitySets(id)
     end
 end
 
+local function noteInterior(iid)
+    if iid and iid ~= 0 then discovered[iid] = true end
+end
+
+-- Entity sets are only meaningful once the interior has streamed in (ready). Scan each discovered
+-- interior the moment it becomes ready, so standing at the room 06 door is enough.
+local function scanReadySets()
+    for iid in pairs(discovered) do
+        if not setsScanned[iid] and call("INTERIOR::IS_INTERIOR_READY", "i32->b", iid) == true then
+            setsScanned[iid] = true
+            say(string.format("probe: interior %d ready — scanning its entity sets", iid))
+            probeEntitySets(iid)
+        end
+    end
+end
+
 local function probeDoors()
     for _, name in ipairs(DOOR_CANDIDATES) do
         local h = vise.mm3_64(name)
         local door, err = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", h)
-        if door then
-            local closed = call("OBJECT::IS_DOOR_CLOSED", "h->b", door)
-            say(string.format("probe door '%s' (%s): handle %s, closed=%s", name, hex(h), tostring(door), tostring(closed)))
-        elseif err then
+        if err then
             say(string.format("probe door '%s': %s", name, tostring(err)))
+        elseif door == nil or door == false or tonumber(door) == 0 then
+            say(string.format("probe door '%s' (%s): no handle — door not loaded (stand at it)", name, hex(h)))
+        else
+            local locked = call("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
+            local closed = call("OBJECT::IS_DOOR_CLOSED", "h->b", door)
+            say(string.format("probe door '%s' (%s): handle=%s locked=%s closed=%s", name, hex(h), tostring(door), tostring(locked), tostring(closed)))
         end
     end
 end
@@ -194,14 +218,29 @@ local function probeGroups()
     end
 end
 
+local function probeUnlocks()
+    -- the game persists unlocks per GUID (MISC::_SET_UNLOCKED_FOR_GUID); check the motel's estate
+    -- and property GUIDs to see whether room 06 currently reads as owned/unlocked.
+    for _, g in ipairs({ { "estate", 0x25DAB739 }, { "property", 0x2BFC1C7D } }) do
+        local unlocked, err = call("MISC::_GET_IS_UNLOCKED_FOR_GUID", "u64->b", g[2])
+        say(string.format("probe unlock %s 0x%08X: %s", g[1], g[2], err and tostring(err) or tostring(unlocked)))
+    end
+end
+
 -- ---------- restore ----------
 local restoreDataLogged = false
 local function unlockDoors()
     for _, name in ipairs(DOOR_NAMES) do
-        local door = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
-        if door then
-            local ok, err = pcall(vise.native.call, "OBJECT::_SET_DOOR_LOCK_STATE", "h,b->", door, false)
-            say(string.format("door '%s': unlock %s", name, ok and "sent" or tostring(err)))
+        if not unlockedDoors[name] then
+            local door = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
+            if door and door ~= false and tonumber(door) ~= 0 then
+                local locked = call("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
+                local ok, err = pcall(vise.native.call, "OBJECT::_SET_DOOR_LOCK_STATE", "h,b->", door, false)
+                if ok then
+                    unlockedDoors[name] = true
+                    say(string.format("door '%s': was locked=%s -> unlock sent", name, tostring(locked)))
+                end
+            end
         end
     end
 end
@@ -409,7 +448,10 @@ vise.on_tick(function(dt: number)
     local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
     local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
     if not near then
-        if wasNear then probed = false end
+        if wasNear then
+            probed = false
+            discovered, setsScanned = {}, {}
+        end
         wasNear = false
         return
     end
@@ -421,17 +463,20 @@ vise.on_tick(function(dt: number)
         probed = true
         say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
         -- where the player actually stands (door, reception, parking) is the most informative spot
-        local pid = probeInteriorAt(x, y, z, "player")
-        local id = probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel")
+        noteInterior(probeInteriorAt(x, y, z, "player"))
+        noteInterior(probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel"))
         for i, p in ipairs(SPOTS) do
-            probeInteriorAt(p[1], p[2], p[3], "spot" .. i)
+            noteInterior(probeInteriorAt(p[1], p[2], p[3], "spot" .. i))
         end
-        probeEntitySets(pid)
-        if id and id ~= pid then probeEntitySets(id) end
         probeDoors()
         probeIpls()
         probeGroups()
+        probeUnlocks()
+        local n = 0
+        for _ in pairs(discovered) do n += 1 end
+        say(string.format("probe: %d interior(s) discovered. Stand at the room 06 door so they load — entity sets are scanned as each becomes ready.", n))
     end
+    if PROBE then scanReadySets() end
     restore()
     if not PROBE then
         if not blipId then makeBlip() end
