@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.1.0 (probe build)
+-- Starlet Motel safehouse — v0.2.0 (probe build)
 --
 -- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -6,7 +6,7 @@
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
 -- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
 --
--- v0.1.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
+-- v0.2.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
 -- (by the names the game uses: "room 06", "reception adjacent door") and tests IPL-name
 -- candidates, logging everything so the restore tables below can be filled in. Walk to the
 -- motel with a post-Chapter-2 save loaded and send the VISE log lines.
@@ -428,7 +428,7 @@ end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.1.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.2.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
