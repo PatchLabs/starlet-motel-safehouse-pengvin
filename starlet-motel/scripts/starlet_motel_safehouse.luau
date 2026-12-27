@@ -16,7 +16,7 @@ local ENABLED = true
 local PROBE = true -- verbose discovery logging; turn off once the CONFIG tables are filled
 
 -- ---------- config (probe refines these) ----------
-local MOTEL = { -5354.0, 3462.0, 0.0 } -- fan-map approximation (Port Gellhorn); probe calibrates
+local MOTEL = { -5354.0, 3462.0, 65.7 } -- fan-map approximation (Port Gellhorn); z from the cell's zone data (~65.7); probe calibrates
 local NEAR, CHECK_EVERY = 350.0, 60
 
 -- Restore tables — filled from the probe log / game data (see README "Status").
@@ -412,11 +412,14 @@ vise.on_tick(function(dt: number)
     if PROBE and not probed then
         probed = true
         say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
+        -- where the player actually stands (door, reception, parking) is the most informative spot
+        local pid = probeInteriorAt(x, y, z, "player")
         local id = probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel")
         for _, off in ipairs({ { 15, 0 }, { -15, 0 }, { 0, 15 }, { 0, -15 } }) do
             probeInteriorAt(MOTEL[1] + off[1], MOTEL[2] + off[2], MOTEL[3], "offset")
         end
-        probeEntitySets(id)
+        probeEntitySets(pid)
+        if id and id ~= pid then probeEntitySets(id) end
         probeDoors()
         probeIpls()
         probeGroups()
