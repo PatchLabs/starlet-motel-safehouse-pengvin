@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.3.0 (probe build)
+-- Starlet Motel safehouse — v0.4.0 (restore build)
 --
 -- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -6,14 +6,15 @@
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
 -- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
 --
--- v0.3.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
--- (by the names the game uses: "room 06", "reception adjacent door") and tests IPL-name
--- candidates, logging everything so the restore tables below can be filled in. Walk to the
--- motel with a post-Chapter-2 save loaded and send the VISE log lines.
+-- v0.4.0 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
+-- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones,
+-- unlocks the doors and adds the map icon / bed / wardrobe. The VISE log prints a one-time IPL
+-- status readout for verification. Ctrl+Shift+F7 / F12 toggles off and re-boards the site.
 --
 -- Needs game_ui.luau (from VISE's scripts\lib) for the map icon / bed / wardrobe features.
 local ENABLED = true
-local PROBE = true -- verbose discovery logging; turn off once the CONFIG tables are filled
+local PROBE = false -- discovery done (v0.4.0 has the real IPL names); false = restore + safehouse mode
 
 -- ---------- config (probe refines these) ----------
 -- Verified from the game's realestate table (story000.rpf 98b264c880a63667.rpf/01790436cb326308.zmt):
@@ -27,9 +28,25 @@ local SPOTS = {
 }
 local NEAR, CHECK_EVERY = 350.0, 60
 
--- Restore tables — filled from the probe log / game data (see README "Status").
-local BOARDED_IPLS = {} -- boarded-up state (boards, tape): removed when restoring
-local RESTORED_IPLS = {} -- restored motel state: requested when restoring
+-- Restore tables — REAL names mined offline from the game's own .#map entries (ViceViewerVI name
+-- list) for the motel area lo_int1_01 (confirmed: it also holds motelroad_01..04 and
+-- cover_prefab_dmg_motel_bathroom_06). The boarded-up look is the lo_int1_01_boarded_windows IPL;
+-- the restored look is lo_int1_01_intact_windows. const_closed/const_open are the shut/open states.
+-- Both single- and doubled-area prefixes are listed (the game's .#map entry doubles the area, as in
+-- jasons-house's ky_35_ky_35_*); restore() only acts on the form the game recognises via its
+-- IS_IPL_ACTIVE guard, so the redundant forms are inert. _lod/_slod are the level-of-detail halves.
+local BOARDED_IPLS = { -- boarded-up state (boards/tape/shut): removed when restoring
+    "lo_int1_01_boarded_windows", "lo_int1_01_boarded_windows_lod", "lo_int1_01_boarded_windows_slod",
+    "lo_int1_01_lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows_lod", "lo_int1_01_lo_int1_01_boarded_windows_slod",
+    "lo_int1_01_const_closed", "lo_int1_01_const_closed_lod", "lo_int1_01_const_closed_slod",
+    "lo_int1_01_lo_int1_01_const_closed", "lo_int1_01_lo_int1_01_const_closed_lod", "lo_int1_01_lo_int1_01_const_closed_slod",
+}
+local RESTORED_IPLS = { -- restored motel state (intact windows / open): requested when restoring
+    "lo_int1_01_intact_windows", "lo_int1_01_intact_windows_lod", "lo_int1_01_intact_windows_slod",
+    "lo_int1_01_lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows_lod", "lo_int1_01_lo_int1_01_intact_windows_slod",
+    "lo_int1_01_const_open", "lo_int1_01_const_open_lod", "lo_int1_01_const_open_slod",
+    "lo_int1_01_lo_int1_01_const_open", "lo_int1_01_lo_int1_01_const_open_lod", "lo_int1_01_lo_int1_01_const_open_slod",
+}
 local SET_WANT = {} -- [entitySet] = wanted active state, for the motel interior
 local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
 local BED_SPOT = nil -- { x, y, z } of room 06's bed (probe: walk it)
@@ -288,7 +305,23 @@ local function unlockDoors()
     end
 end
 
+local iplStatusLogged = false
 local function restore()
+    -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
+    -- active (and which name form resolves) — verification that doesn't depend on the visuals.
+    if not iplStatusLogged then
+        iplStatusLogged = true
+        local parts = {}
+        for _, n in ipairs({
+            "lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows",
+            "lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows",
+            "lo_int1_01_const_closed", "lo_int1_01_const_open",
+        }) do
+            local on = call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n))
+            table.insert(parts, string.format("%s=%s", n:gsub("^lo_int1_01_", ""), tostring(on)))
+        end
+        say("IPL status: " .. table.concat(parts, ", "))
+    end
     local changed = 0
     for _, n in ipairs(BOARDED_IPLS) do
         if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
@@ -303,24 +336,33 @@ local function restore()
         end
     end
     unlockDoors()
-    if #BOARDED_IPLS == 0 and #RESTORED_IPLS == 0 and next(SET_WANT) == nil and not restoreDataLogged then
-        restoreDataLogged = true
-        say("restore: no IPL/set data yet — fill the tables from the probe log (see README)")
-    elseif changed > 0 then
+    if changed > 0 then
         say(string.format("restore: %d change(s) applied", changed))
     end
 end
 
 rollback = function()
-    -- TODO: put the motel back to boarded-up once the probe data exists (the original restores
-    -- the previous reception sets and re-boards the site).
+    -- re-board the site: remove the restored IPLs we requested and re-request the boarded-up ones,
+    -- so toggling the mod off (Ctrl+Shift+F7/F12) returns the motel to its lost-safehouse look.
+    local changed = 0
+    for _, n in ipairs(RESTORED_IPLS) do
+        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
+            call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
+            changed += 1
+        end
+    end
+    for _, n in ipairs(BOARDED_IPLS) do
+        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
+            call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
+            changed += 1
+        end
+    end
     if okUI and blipId then
         GameUI.remove_blip(blipId)
         blipId = nil
-        say("map icon removed")
     end
     if dropPrompts then dropPrompts() end
-    say("rollback: boarded-up restore not implemented yet (probe build)")
+    say(string.format("rollback: re-boarded the motel (%d change(s)); map icon + prompts removed", changed))
 end
 
 -- ---------- map icon ----------
@@ -496,7 +538,7 @@ end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.3.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.4.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
