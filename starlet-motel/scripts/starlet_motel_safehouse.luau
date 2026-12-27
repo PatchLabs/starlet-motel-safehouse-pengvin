@@ -1,0 +1,429 @@
+-- Starlet Motel safehouse — v0.1.0 (probe build)
+--
+-- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
+-- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
+-- safehouse. This script aims to restore the motel (boards and tape off, pool, reception,
+-- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
+-- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
+--
+-- v0.1.0 is the DISCOVERY build: it locates the motel interior, its entity sets, its doors
+-- (by the names the game uses: "room 06", "reception adjacent door") and tests IPL-name
+-- candidates, logging everything so the restore tables below can be filled in. Walk to the
+-- motel with a post-Chapter-2 save loaded and send the VISE log lines.
+--
+-- Needs game_ui.luau (from VISE's scripts\lib) for the map icon / bed / wardrobe features.
+local ENABLED = true
+local PROBE = true -- verbose discovery logging; turn off once the CONFIG tables are filled
+
+-- ---------- config (probe refines these) ----------
+local MOTEL = { -5354.0, 3462.0, 0.0 } -- fan-map approximation (Port Gellhorn); probe calibrates
+local NEAR, CHECK_EVERY = 350.0, 60
+
+-- Restore tables — filled from the probe log / game data (see README "Status").
+local BOARDED_IPLS = {} -- boarded-up state (boards, tape): removed when restoring
+local RESTORED_IPLS = {} -- restored motel state: requested when restoring
+local SET_WANT = {} -- [entitySet] = wanted active state, for the motel interior
+local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
+local BED_SPOT = nil -- { x, y, z } of room 06's bed (probe: walk it)
+local WARDROBE_SPOT = nil -- { x, y, z } of room 06's wardrobe (probe: walk it)
+
+-- IPL-name candidates to test (the original mod verifies with a "map-group readback"; these
+-- names are guesses from the game's naming style — "lo_" = Lowlands region, per the Starlet
+-- Motel cat ped's resource path).
+local IPL_CANDIDATES = {
+    "cStarletMotel", "starlet_motel", "StarletMotel", "starlet",
+    "lo_starlet_motel", "lo_int1_01", "lo_int1_01_starlet_motel",
+    "starlet_motel_boarded", "starlet_motel_boarded_up", "boarded_starlet_motel",
+    "starlet_motel_police", "starlet_motel_tape", "port_gellhorn_motel",
+    "room_06", "starlet_room_06", "motel_06",
+}
+local DOOR_CANDIDATES = {
+    "room 06", "Room 06", "room_06", "room06", "reception adjacent door",
+    "reception", "starlet motel", "motel room 06",
+}
+
+local okUI, GameUI = pcall(require, "game_ui")
+
+-- ---------- native helpers ----------
+local queue = {}
+local function say(s) table.insert(queue, "Starlet Motel: " .. s) end
+local function call(name, sig, ...)
+    local r = table.pack(pcall(vise.native.call, name, sig, ...))
+    if not r[1] then return nil, r[2] end
+    return r[2], nil, r[3], r[4]
+end
+local function me() return call("PLAYER::PLAYER_PED_ID", "->h") end
+local function myPos()
+    local ped = me()
+    if not ped then return nil end
+    local ok, x, y, z = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if ok and x then return x, y, z end
+    return nil
+end
+local function hex(u) return string.format("0x%016X", u or 0) end
+-- Luau's buffer library has no 64-bit integer read: combine two u32s.
+local function readu64(buf, off)
+    local lo = buffer.readu32(buf, off)
+    local hi = buffer.readu32(buf, off + 4)
+    return lo + hi * 4294967296
+end
+
+-- forward declarations (checkKeys/rollback reference each other)
+local blipId, rollback, dropPrompts
+
+-- ---------- toggle keys ----------
+-- Ctrl+Shift+F7 toggles the mod; Ctrl+Shift+F12 turns it off for the session (the original
+-- turns it off until the next save load; VISE has no load event yet, so it stays off until
+-- the game restarts — same removal flow: turn off, save, quit, remove).
+local VK_F7, VK_F12, VK_LCTRL, VK_RCTRL, VK_LSHIFT, VK_RSHIFT = 0x76, 0x7B, 0xA2, 0xA3, 0xA0, 0xA1
+local function keyDown(vk)
+    local ok, v = pcall(vise.input.is_key_down, vk)
+    return ok and v == true
+end
+local function ctrlShift() return (keyDown(VK_LCTRL) or keyDown(VK_RCTRL)) and (keyDown(VK_LSHIFT) or keyDown(VK_RSHIFT)) end
+local prevF7, prevF12 = false, false
+local function checkKeys()
+    local f7 = ctrlShift() and keyDown(VK_F7)
+    local f12 = ctrlShift() and keyDown(VK_F12)
+    if f7 and not prevF7 then
+        ENABLED = not ENABLED
+        say(ENABLED and "toggled ON (Ctrl+Shift+F7)" or "toggled OFF (Ctrl+Shift+F7)")
+        if not ENABLED and rollback then rollback() end
+    end
+    if f12 and not prevF12 then
+        ENABLED = false
+        say("turned OFF for this session (Ctrl+Shift+F12). Save now, then the mod can be removed.")
+        if rollback then rollback() end
+    end
+    prevF7, prevF12 = f7, f12
+end
+
+-- ---------- discovery probes ----------
+local function probeInteriorAt(x, y, z, tag)
+    local id, err = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
+    if not id then
+        say(string.format("probe %s: no interior at %.1f %.1f (%s)", tag, x, y, tostring(err)))
+        return nil
+    end
+    local ready = call("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
+    say(string.format("probe %s: interior id %d at %.1f %.1f %.1f, ready=%s", tag, id, x, y, z, tostring(ready)))
+    -- interior name hash + location (out params via buffers; signature is a guess, logged on failure)
+    local posBuf, hashBuf = buffer.create(12), buffer.create(8)
+    local ok, e2 = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_LOCATION_AND_NAMEHASH", "i32,buf,buf->", id, posBuf, hashBuf)
+    if ok then
+        local okRead, px, py, pz, nh = pcall(function()
+            return buffer.readf32(posBuf, 0), buffer.readf32(posBuf, 4), buffer.readf32(posBuf, 8), readu64(hashBuf, 0)
+        end)
+        if okRead then
+            say(string.format("probe %s: interior location %.1f %.1f %.1f namehash %s", tag, px, py, pz, hex(nh)))
+        else
+            say(string.format("probe %s: interior %d found, but reading its location failed: %s", tag, id, tostring(px)))
+        end
+    else
+        say(string.format("probe %s: location/namehash call failed: %s", tag, tostring(e2)))
+    end
+    return id
+end
+
+local function probeEntitySets(id)
+    if not id then return end
+    local valid = {}
+    for s = 0, 255 do
+        if call("INTERIOR::_IS_INTERIOR_ENTITY_SET_VALID", "i32,u32->b", id, s) == true then
+            table.insert(valid, s)
+        end
+    end
+    local parts = {}
+    for _, s in ipairs(valid) do
+        local on = call("INTERIOR::IS_INTERIOR_ENTITY_SET_ACTIVE", "i32,u32->b", id, s)
+        table.insert(parts, string.format("%d(%s)", s, on == true and "on" or "off"))
+    end
+    say(string.format("probe interior %d: %d valid entity set(s): %s", id, #valid, table.concat(parts, ", ")))
+    -- what is in each set (count; signature is a guess, logged on failure)
+    for _, s in ipairs(valid) do
+        local n, err = call("INTERIOR::_GET_ENTITIES_OF_INTERIOR_ENTITY_SET", "i32,u32->i32", id, s)
+        say(string.format("probe set %d: %s (%s)", s, tostring(n), tostring(err or "ok")))
+    end
+end
+
+local function probeDoors()
+    for _, name in ipairs(DOOR_CANDIDATES) do
+        local h = vise.mm3_64(name)
+        local door, err = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", h)
+        if door then
+            local closed = call("OBJECT::IS_DOOR_CLOSED", "h->b", door)
+            say(string.format("probe door '%s' (%s): handle %s, closed=%s", name, hex(h), tostring(door), tostring(closed)))
+        elseif err then
+            say(string.format("probe door '%s': %s", name, tostring(err)))
+        end
+    end
+end
+
+local function probeIpls()
+    for _, name in ipairs(IPL_CANDIDATES) do
+        local on, err = call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(name))
+        if on == true then
+            say(string.format("probe IPL '%s' (%s): ACTIVE", name, hex(vise.mm3_64(name))))
+        elseif err then
+            say(string.format("probe IPL '%s': %s", name, tostring(err)))
+        end
+    end
+end
+
+local function probeGroups()
+    -- the original mod verifies its work with a "map-group readback" (group-name candidate:
+    -- cStarletMotel). Try reading member hashes of a few candidate group names.
+    for _, name in ipairs({ "cStarletMotel", "starlet_motel", "StarletMotel" }) do
+        local buf = buffer.create(4 * 64)
+        local ok, count = pcall(vise.native.call, "MISC::_GET_GROUP_MEMBER_HASHES", "u64,buf->i32", vise.mm3_64(name), buf)
+        if ok and type(count) == "number" and count > 0 then
+            local t = {}
+            for i = 0, math.min(count, 64) - 1 do table.insert(t, hex(readu64(buf, i * 8))) end
+            say(string.format("probe group '%s': %d member(s): %s", name, count, table.concat(t, " ")))
+        else
+            say(string.format("probe group '%s': %s", name, tostring(ok and "no members" or count)))
+        end
+    end
+end
+
+-- ---------- restore ----------
+local restoreDataLogged = false
+local function unlockDoors()
+    for _, name in ipairs(DOOR_NAMES) do
+        local door = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
+        if door then
+            local ok, err = pcall(vise.native.call, "OBJECT::_SET_DOOR_LOCK_STATE", "h,b->", door, false)
+            say(string.format("door '%s': unlock %s", name, ok and "sent" or tostring(err)))
+        end
+    end
+end
+
+local function restore()
+    local changed = 0
+    for _, n in ipairs(BOARDED_IPLS) do
+        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
+            call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
+            changed += 1
+        end
+    end
+    for _, n in ipairs(RESTORED_IPLS) do
+        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
+            call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
+            changed += 1
+        end
+    end
+    unlockDoors()
+    if #BOARDED_IPLS == 0 and #RESTORED_IPLS == 0 and next(SET_WANT) == nil and not restoreDataLogged then
+        restoreDataLogged = true
+        say("restore: no IPL/set data yet — fill the tables from the probe log (see README)")
+    elseif changed > 0 then
+        say(string.format("restore: %d change(s) applied", changed))
+    end
+end
+
+rollback = function()
+    -- TODO: put the motel back to boarded-up once the probe data exists (the original restores
+    -- the previous reception sets and re-boards the site).
+    if okUI and blipId then
+        GameUI.remove_blip(blipId)
+        blipId = nil
+        say("map icon removed")
+    end
+    if dropPrompts then dropPrompts() end
+    say("rollback: boarded-up restore not implemented yet (probe build)")
+end
+
+-- ---------- map icon ----------
+local function makeBlip()
+    if not okUI then say("map icon: game_ui.luau not found in scripts\\lib") return end
+    if blipId then return end
+    local style, serr = GameUI.map.style("starlet_motel_safehouse", {})
+    local coords = { x = MOTEL[1], y = MOTEL[2], z = MOTEL[3] }
+    local id, berr
+    if style then id, berr = GameUI.map.blip(coords, { style = style, text = "Starlet Motel" }) end
+    if not id then id, berr = GameUI.map.blip(coords, { text = "Starlet Motel" }) end
+    if id then
+        blipId = id
+        say(string.format("map icon: blip %d (style %s%s)", id, tostring(style), serr and (" " .. tostring(serr)) or ""))
+    else
+        say("map icon: failed " .. tostring(berr))
+    end
+end
+
+-- ---------- bed, wardrobe, sleep ----------
+local bedPrompt, wardPrompt = nil, nil
+dropPrompts = function()
+    if bedPrompt then pcall(function() bedPrompt:remove() end) end
+    if wardPrompt then pcall(function() wardPrompt:remove() end) end
+    bedPrompt, wardPrompt = nil, nil
+end
+
+local function sleep()
+    local h = call("CLOCK::GET_CLOCK_HOURS", "->i32")
+    local m = call("CLOCK::GET_CLOCK_MINUTES", "->i32")
+    if not h then say("sleep: could not read the clock") return end
+    local nh = (h + 8) % 24
+    local _, err = call("CLOCK::ADVANCE_CLOCK_TIME_TO", "i32,i32,i32->", nh, m or 0, 0)
+    say(string.format("sleep: %02d:%02d -> %02d:%02d %s", h, m or 0, nh, m or 0, err and tostring(err) or "ok"))
+    if okUI then GameUI.hint("STARLET MOTEL", "You slept 8 hours in room 06.", 4) end
+end
+
+-- Wardrobe: 3 outfits kept in the player's story saves (same pattern as the Jason's House mod).
+local SAVE_NAME = "Starlet Motel Wardrobe"
+local NONE = "0x0000000000000000"
+local seenGen, outfits = -1, {}
+local function encode()
+    local lines = {}
+    for i = 1, 3 do
+        local o = outfits[i]
+        if o then table.insert(lines, i .. "|" .. o.model .. "|" .. table.concat(o.items, ",")) end
+    end
+    return table.concat(lines, "\n")
+end
+local function decode(s)
+    local t = {}
+    for line in string.gmatch(s or "", "[^\n]+") do
+        local i, model, list = string.match(line, "^(%d)|([^|]+)|(.*)$")
+        if i then
+            local items = {}
+            for it in string.gmatch(list, "[^,]+") do table.insert(items, it) end
+            t[tonumber(i)] = { model = model, items = items }
+        end
+    end
+    return t
+end
+local function readSave()
+    local ok, gen, payload = pcall(vise.gameui.save_get, SAVE_NAME)
+    if not ok or type(gen) ~= "number" then return end
+    if gen ~= seenGen then
+        seenGen = gen
+        outfits = decode(payload)
+    end
+end
+local loading = nil
+local function saveOutfit(slot)
+    local ped = me()
+    local model = ped and call("ENTITY::GET_ENTITY_MODEL", "h->u64", ped)
+    local coll = call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
+    if not (ped and model and coll) then say("wardrobe: could not copy the outfit") return end
+    local items = {}
+    if call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", ped, coll) then
+        for i = 0, 200 do
+            local it = call("VISE::_GET_OUTFIT_COLLECTION_ITEM", "i32,i32->u64", coll, i)
+            if not it or it == NONE then break end
+            table.insert(items, it)
+        end
+    end
+    call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+    if #items == 0 then say("wardrobe: the outfit copy was empty") return end
+    outfits[slot] = { model = model, items = items }
+    local ok, setOk, why = pcall(vise.gameui.save_set, SAVE_NAME, seenGen, encode())
+    say(string.format("wardrobe: outfit %d saved (%d items), save_set %s %s", slot, #items, tostring(ok and setOk), tostring(why)))
+    if okUI then GameUI.hint("WARDROBE", "Outfit " .. slot .. " kept. Save the game to keep it for good.", 4) end
+end
+local function wearOutfit(slot)
+    local o = outfits[slot]
+    local ped = me()
+    if not (o and ped) then return end
+    local model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", ped)
+    if model ~= o.model then
+        if okUI then GameUI.hint("WARDROBE", "That outfit belongs to the other character.", 4) end
+        return
+    end
+    local coll = call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
+    if not coll then return end
+    for _, it in ipairs(o.items) do
+        call("MISC::_INSERT_OUTFIT_COLLECTION_ITEM", "i32,u64->b", coll, it)
+    end
+    local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", coll)
+    if ok and taken then loading = { coll = coll, waited = 0, slot = slot }
+    else call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll) end
+end
+local function pollLoad(dt)
+    local l = loading
+    if not l then return end
+    l.waited += dt
+    local ok, done = pcall(function()
+        l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
+        if not vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then return false end
+        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", me(), l.req, false)
+        return true
+    end)
+    if ok and not done and l.waited <= 5 then return end
+    pcall(vise.native.call, "MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", l.coll)
+    loading = nil
+end
+local function openWardrobe()
+    if not okUI then return end
+    local rows, acts = {}, {}
+    for i = 1, 3 do
+        table.insert(rows, outfits[i] and ("Wear outfit " .. i) or { text = "Empty " .. i, enabled = false })
+        table.insert(acts, function() wearOutfit(i) end)
+    end
+    for i = 1, 3 do
+        table.insert(rows, "Save as outfit " .. i)
+        table.insert(acts, function() saveOutfit(i) end)
+    end
+    table.insert(rows, "Leave"); table.insert(acts, function() end)
+    local ok, why = GameUI.menu(rows, { on_select = function(index) local f = acts[index]; if f then f() end end })
+    if not ok then say("wardrobe list failed: " .. tostring(why)) end
+end
+
+local function keepPrompts()
+    if not okUI then return end
+    if BED_SPOT and not (bedPrompt and bedPrompt:exists()) then
+        bedPrompt = GameUI.prompt_at(BED_SPOT[1], BED_SPOT[2], BED_SPOT[3], "SLEEP", function() sleep() end)
+    end
+    if WARDROBE_SPOT and not (wardPrompt and wardPrompt:exists()) then
+        wardPrompt = GameUI.prompt_at(WARDROBE_SPOT[1], WARDROBE_SPOT[2], WARDROBE_SPOT[3], "WARDROBE", function() openWardrobe() end)
+    end
+end
+
+-- ---------- main tick ----------
+local tick, wasNear, probed = 0, false, false
+say("v0.1.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+    .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
+    .. ") with a post-Chapter-2 save.")
+
+vise.on_tick(function(dt: number)
+    for _ = 1, 8 do
+        local line = table.remove(queue, 1)
+        if not line then break end
+        vise.log(line)
+    end
+    if okUI then GameUI.update() end
+    checkKeys()
+    pollLoad(dt)
+    if not ENABLED then return end
+    readSave()
+    local x, y, z = myPos()
+    if not x then return end
+    local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
+    local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
+    if not near then
+        if wasNear then probed = false end
+        wasNear = false
+        return
+    end
+    wasNear = true
+    tick += 1
+    if tick < CHECK_EVERY then return end
+    tick = 0
+    if PROBE and not probed then
+        probed = true
+        say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
+        local id = probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel")
+        for _, off in ipairs({ { 15, 0 }, { -15, 0 }, { 0, 15 }, { 0, -15 } }) do
+            probeInteriorAt(MOTEL[1] + off[1], MOTEL[2] + off[2], MOTEL[3], "offset")
+        end
+        probeEntitySets(id)
+        probeDoors()
+        probeIpls()
+        probeGroups()
+    end
+    restore()
+    if not PROBE then
+        if not blipId then makeBlip() end
+        keepPrompts()
+    end
+end)

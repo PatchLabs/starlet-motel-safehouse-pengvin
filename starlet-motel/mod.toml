@@ -1,0 +1,7 @@
+name = "Starlet Motel Safehouse"
+version = "0.1.0"
+author = "PatchLabs (independent PengVIn implementation); concept: sjackp's Checking Out"
+description = "Restores the Starlet Motel after Chapter 2 and gives room 06 back as a safehouse for Jason and Lucia. Script side via VISE."
+library = "libstarlet_motel.so"
+requires = ["vise"]
+enabled = true

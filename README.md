@@ -1,0 +1,86 @@
+# Starlet Motel Safehouse — PengVIn port (Linux)
+
+An independent PengVIn/VISE implementation of the idea behind sjackp's **Checking Out — Restored
+Starlet Motel Safehouse from Chapter 2** (a Windows/Vodka native mod): after Chapter 2 the Starlet
+Motel in Port Gellhorn is boarded up and room 06 is lost as a safehouse. This mod aims to restore
+the motel and give room 06 back to Jason and Lucia on Linux, through [PengVIn](https://github.com/PatchLabs)'s
+mod host and [VISE](https://github.com/letilav0/VISE) (the Luau scripting runtime).
+
+**This is not a code port.** The original's source is not public and is all-rights-reserved; its
+author was not asked to copy anything. This repo re-implements the documented behavior from
+scratch. The original mod is credited as the concept and behavior reference; game-data names
+(door names, group-name candidates) observed in its public release are used only as identifiers
+to query the game, never as code.
+
+## Status: v0.1.0 — discovery/probe build
+
+The package runs and probes the game world; the restore tables (IPL names, entity sets, bed and
+wardrobe spots) are still being filled from data discovery:
+
+- `vicerpf` (RPF9 tool) + its `names build` list to name the game's archives and interiors,
+- an in-game probe script (this one) that logs the motel's interior id, entity sets, doors
+  (`room 06`, `reception adjacent door`), map-group readback and IPL-name candidates.
+
+Once the probe data is in, the restore path activates: boards/tape IPLs off, restored motel IPLs
+on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign
+always lit, safehouse map icon, bed (sleep +8 h) and wardrobe (3 outfits per character, kept in
+the story save) — the same feature set the original documents.
+
+## Install
+
+Requires PengVIn with the `vise` mod installed and enabled.
+
+```sh
+./install.sh          # builds if needed, copies into ~/.local/share/PengVIn/mods/starlet-motel
+```
+
+Or manually: copy `starlet-motel/mod.toml`, `libstarlet_motel.so` (from `target/quick/`) and
+`starlet-motel/scripts/` into `~/.local/share/PengVIn/mods/starlet-motel/`.
+
+Start the game, load a **post-Chapter-2 save**, and walk to the Starlet Motel (Port Gellhorn,
+approximately X -5354, Y 3462 — the probe log calibrates the exact spot). VISE logs the mod's
+lines (`Starlet Motel: ...`); in the probe build they are discovery output.
+
+## Controls
+
+| Keys | What they do |
+| --- | --- |
+| **Ctrl+Shift+F7** | Toggle the mod on/off |
+| **Ctrl+Shift+F12** | Turn the mod off for the session (the original: until the next save load). Turn it off, **save**, quit, then remove — the safehouse icon goes away with it |
+
+## Build from source
+
+```sh
+cargo build --profile quick   # produces target/quick/libstarlet_motel.so
+```
+
+The workspace vendors the two build dependencies (`sdk/pengvin-mod` — the PengVIn native-mod ABI,
+and `vise-bridge` — the registration bridge to VISE), so it builds standalone with a Rust 1.100.x
+toolchain. The `.so` is only a bridge that tells VISE where `scripts/` is; there is no native
+plugin code (same shape as the Jason's House PengVIn package).
+
+## Repo layout
+
+```
+Cargo.toml                  workspace root (sdk + vise-bridge + starlet-motel)
+sdk/pengvin-mod/            vendored PengVIn mod ABI crate
+vise-bridge/                vendored VISE registration bridge crate
+starlet-motel/
+  mod.toml                  PengVIn mod manifest (requires = ["vise"])
+  src/lib.rs                17-line bridge (GenericViseMod, NAME = "starlet-motel")
+  scripts/starlet_motel_safehouse.luau   the mod: probe + restore + safehouse
+install.sh / uninstall.sh
+```
+
+## Credits
+
+- **sjackp** — original *Checking Out* mod (concept, documented behavior, removal procedure).
+- **VISE** (letilav0) and **PengVIn** — the Linux mod host and Luau runtime this ports through.
+- **vicerpf** (0x000NULL / Ethan Aldrich) and the ViceViewerVI / OpenVI-CE public name lists —
+  game-data discovery tooling.
+- Fan-map coordinates for Port Gellhorn from gta6safehouse.com (CC BY 4.0).
+
+## License
+
+GPL-3.0-or-later (see `LICENSE`). This project is independent and has no affiliation with
+Rockstar Games or Take-Two Interactive.
