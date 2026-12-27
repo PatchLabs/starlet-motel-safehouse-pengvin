@@ -23,19 +23,23 @@ wardrobe spots) are still being filled from data discovery:
 
 Data discovery so far (offline, from the game files and a decrypted save):
 
-- Motel cell located: `levels.rpf` cell `6641e8c94cb56c67` — zone group `0xD3B6DB7E` covers the
-  motel band (Y 3453–3497, z ≈ 65.7; neighbours `0x38726598`, `0x0E4298A2`). The probe's reference
-  point is calibrated to that z.
-- Map-location entities for the motel (common.rpf location lookup): `CustomEntity34_5468`,
-  `_96780`, `_100355`, `_100387`, `_101773`–`_101787`.
-- The motel is **not** one of the 27 realestate properties (story000.rpf
-  `98b264c880a63667.rpf/01790436cb326308.zmt`) — it is another estate class. The save's estate
-  ledger has 37 GUID entries (flag `0x67d26872`, type column `0x8c060170`); 34 are not realestate
-  properties, so the motel's estate GUID is among those (the 26 `col=2` entries are the likely
-  class). Property/estate hashes are not joaat of guessable names, so the GUID is identified from
-  the in-game estate natives or the story000 estate tables, not by name-guessing.
-- Ped resource path `lo_int1_01_starlet_motel_cat_*` (Lowlands) backs the `lo_int1_01` IPL-name
-  candidates.
+- **Estate identified**: the Starlet Motel is realestate estate `0x25DAB739`, property hash
+  `0x2BFC1C7D`, gameshape `RE_StarletMotel` (story000.rpf `98b264c880a63667.rpf/01790436cb326308.zmt`;
+  the kid-hash = joaat(gameshape) pattern was verified across estates). In a post-Chapter-2 save its
+  ownership flag (`0x67d26872`) is 0 — the lost-safehouse state the restore targets. The
+  save-ownership route (flip the flag + add the inventory property, as the Jason's House tool does)
+  has everything it needs.
+- **Coordinates verified**: the estate's 7 entity placements put the building at X -5336…-5363,
+  Y 3468…3483, z ≈ 66; the two flag=01 placements (-5355.67, 3483.02) and (-5353.42, 3480.20) are
+  the door candidates (room 06 / reception). The probe's reference point and spot list come from
+  these.
+- Motel cell: `levels.rpf` cell `6641e8c94cb56c67` (zone group `0xD3B6DB7E`, Y 3453–3497).
+- Map-location entities: `CustomEntity34_5468`, `_96780`, `_100355`, `_100387`, `_101773`–`_101787`.
+- Story/ambient names: gameshape `ambientinteraction_starletmotel`, conditions
+  `IsInsidePrtGellhornMotel(Estate)`, reception leaflets (`GellhornMotelReception*Leaflet`),
+  ped paths `lo_int1_01_starlet_motel_cat_*`.
+- Still needed from the in-game probe: interior ids, entity-set ids + dirty/clean states, door
+  handles, boarded/restored IPL names, group members, bed/wardrobe spots.
 
 Once the probe data is in, the restore path activates: boards/tape IPLs off, restored motel IPLs
 on, room 06 + reception entity sets on, doors unlocked, pool, outside lights 18:00–06:00, sign

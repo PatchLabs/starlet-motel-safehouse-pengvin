@@ -16,7 +16,15 @@ local ENABLED = true
 local PROBE = true -- verbose discovery logging; turn off once the CONFIG tables are filled
 
 -- ---------- config (probe refines these) ----------
-local MOTEL = { -5354.0, 3462.0, 65.7 } -- fan-map approximation (Port Gellhorn); z from the cell's zone data (~65.7); probe calibrates
+-- Verified from the game's realestate table (story000.rpf 98b264c880a63667.rpf/01790436cb326308.zmt):
+-- estate 0x25DAB739, property 0x2BFC1C7D, gameshape RE_StarletMotel; building centre of its 7 placements.
+local MOTEL = { -5350.0, 3478.0, 66.2 }
+-- The estate's 7 entity placements (realestate table): the two flag=01 spots are the door candidates.
+local SPOTS = {
+    { -5362.77, 3482.70, 67.30 }, { -5355.668, 3483.0208, 66.0974 }, { -5353.4194, 3480.1995, 66.1116 },
+    { -5336.0024, 3467.9644, 66.1165 }, { -5341.0024, 3476.777, 66.0769 },
+    { -5274.4297, 3532.5396, 64.8523 }, { -5277.1987, 3530.6233, 64.7331 },
+}
 local NEAR, CHECK_EVERY = 350.0, 60
 
 -- Restore tables — filled from the probe log / game data (see README "Status").
@@ -415,8 +423,8 @@ vise.on_tick(function(dt: number)
         -- where the player actually stands (door, reception, parking) is the most informative spot
         local pid = probeInteriorAt(x, y, z, "player")
         local id = probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel")
-        for _, off in ipairs({ { 15, 0 }, { -15, 0 }, { 0, 15 }, { 0, -15 } }) do
-            probeInteriorAt(MOTEL[1] + off[1], MOTEL[2] + off[2], MOTEL[3], "offset")
+        for i, p in ipairs(SPOTS) do
+            probeInteriorAt(p[1], p[2], p[3], "spot" .. i)
         end
         probeEntitySets(pid)
         if id and id ~= pid then probeEntitySets(id) end
