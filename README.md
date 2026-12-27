@@ -12,16 +12,22 @@ scratch. The original mod is credited as the concept and behavior reference; gam
 (door names, group-name candidates) observed in its public release are used only as identifiers
 to query the game, never as code.
 
-## Status: v0.2.0 — discovery/probe build
+## Status: v0.4.0 — restore build (real IPL names, mined offline)
 
-The package runs and probes the game world; the restore tables (IPL names, entity sets, bed and
-wardrobe spots) are still being filled from data discovery:
+The restore is no longer guesswork. Using `vicerpf` (the RPF9 tool the 2-garages mod ships) plus the
+public **ViceViewerVI name list** (~1M names, fetched once — no RAM-heavy package scan), the motel's
+actual state IPLs were identified from the game's own data:
 
-- `vicerpf` (RPF9 tool) + its `names build` list to name the game's archives and interiors,
-- an in-game probe script (this one) that logs the motel's interior id, entity sets, doors
-  (`room 06`, `reception adjacent door`), map-group readback and IPL-name candidates.
+- **Motel area = `lo_int1_01`** (confirmed: the same area holds `motelroad_01..04` and
+  `cover_prefab_dmg_motel_bathroom_06`).
+- **Boarded-up look = `lo_int1_01_boarded_windows`** IPL; **restored look =
+  `lo_int1_01_intact_windows`**; `const_closed` / `const_open` are the shut/open states.
+- `restore()` removes the boarded IPLs and requests the restored ones (the Jason's House
+  remove-if-active / request-if-inactive pattern), unlocks the doors, and adds the map icon / bed /
+  wardrobe. A one-time **IPL status readout** is logged for verification. `Ctrl+Shift+F7`/`F12`
+  toggles off and **re-boards** the site (rollback implemented).
 
-Data discovery so far (offline, from the game files and a decrypted save):
+Earlier discovery (offline, from the game files and a decrypted save):
 
 - **Estate identified**: the Starlet Motel is realestate estate `0x25DAB739`, property hash
   `0x2BFC1C7D`, gameshape `RE_StarletMotel` (story000.rpf `98b264c880a63667.rpf/01790436cb326308.zmt`;
@@ -38,8 +44,11 @@ Data discovery so far (offline, from the game files and a decrypted save):
 - Story/ambient names: gameshape `ambientinteraction_starletmotel`, conditions
   `IsInsidePrtGellhornMotel(Estate)`, reception leaflets (`GellhornMotelReception*Leaflet`),
   ped paths `lo_int1_01_starlet_motel_cat_*`.
-- Still needed from the in-game probe: entity-set ids + dirty/clean states, door handles,
-  boarded/restored IPL names, group members, bed/wardrobe spots.
+- **Resolved in v0.4.0** (offline via vicerpf + the ViceViewerVI name list): the boarded/restored
+  IPL names (`lo_int1_01_boarded_windows` → `lo_int1_01_intact_windows`). Still open: door *object*
+  handles (the realestate placement hashes are internal ids with no name; door unlock currently relies
+  on the guessed names and may be a no-op), interior entity-set hashes, and exact bed/wardrobe spots
+  (the script's SLEEP/WARDROBE prompt fallback covers the safehouse function meanwhile).
 
 The first two in-game probe runs fixed the interior ids and the ownership state:
 
