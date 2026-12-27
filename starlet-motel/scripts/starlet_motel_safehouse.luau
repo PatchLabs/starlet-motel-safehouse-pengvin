@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.4.0 (restore build)
+-- Starlet Motel safehouse — v0.4.1 (restore build)
 --
 -- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -6,7 +6,7 @@
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
 -- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
 --
--- v0.4.0 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- v0.4.1 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
 -- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
 -- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones,
 -- unlocks the doors and adds the map icon / bed / wardrobe. The VISE log prints a one-time IPL
@@ -14,7 +14,12 @@
 --
 -- Needs game_ui.luau (from VISE's scripts\lib) for the map icon / bed / wardrobe features.
 local ENABLED = true
-local PROBE = false -- discovery done (v0.4.0 has the real IPL names); false = restore + safehouse mode
+local PROBE = false -- discovery done (v0.4.1 has the real IPL names); false = restore + safehouse mode
+-- The game shows its own native safehouse blip now that the motel is owned (the ownership save-edit
+-- re-enables the game's safehouse — the same native icon Jason's House relies on, and why its
+-- OWN_MAP_ICON is false too). Our own icon would duplicate it, so it's off by default; the
+-- makeBlip function stays as a fallback in case a save ever lacks the native icon.
+local OWN_MAP_ICON = false
 
 -- ---------- config (probe refines these) ----------
 -- Verified from the game's realestate table (story000.rpf 98b264c880a63667.rpf/01790436cb326308.zmt):
@@ -538,7 +543,7 @@ end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.4.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.4.1 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
@@ -584,7 +589,7 @@ vise.on_tick(function(dt: number)
     if PROBE then scanReadySets() end
     restore()
     if not PROBE then
-        if not blipId then makeBlip() end
+        if OWN_MAP_ICON and not blipId then makeBlip() end
         keepPrompts()
     end
 end)
