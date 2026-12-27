@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.4.1 (restore build)
+-- Starlet Motel safehouse — v0.4.2 (restore build)
 --
 -- An independent PengVIn/VISE implementation of the idea behind sjackp's "Checking Out" mod:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -6,7 +6,7 @@
 -- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
 -- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
 --
--- v0.4.1 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- v0.4.2 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
 -- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
 -- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones,
 -- unlocks the doors and adds the map icon / bed / wardrobe. The VISE log prints a one-time IPL
@@ -14,7 +14,7 @@
 --
 -- Needs game_ui.luau (from VISE's scripts\lib) for the map icon / bed / wardrobe features.
 local ENABLED = true
-local PROBE = false -- discovery done (v0.4.1 has the real IPL names); false = restore + safehouse mode
+local PROBE = false -- discovery done (v0.4.2 has the real IPL names); false = restore + safehouse mode
 -- The game shows its own native safehouse blip now that the motel is owned (the ownership save-edit
 -- re-enables the game's safehouse — the same native icon Jason's House relies on, and why its
 -- OWN_MAP_ICON is false too). Our own icon would duplicate it, so it's off by default; the
@@ -311,6 +311,7 @@ local function unlockDoors()
 end
 
 local iplStatusLogged = false
+local toldRestored = false -- log "restored" once per approach (jasons-house told-flag pattern); reset when you leave
 local function restore()
     -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
     -- active (and which name form resolves) — verification that doesn't depend on the visuals.
@@ -341,8 +342,13 @@ local function restore()
         end
     end
     unlockDoors()
-    if changed > 0 then
-        say(string.format("restore: %d change(s) applied", changed))
+    -- Log once per approach, then stay quiet while re-asserting. The game re-arms the boarded IPL
+    -- between checks (its streaming system owns that content); re-removing it each cycle is the
+    -- intended behaviour and keeps the boards gone across cell reloads / fast travel / relog. This
+    -- mirrors jasons-house's toldOutside/toldInside flags so the log isn't spammed every 60 ticks.
+    if changed > 0 and not toldRestored then
+        say(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changed))
+        toldRestored = true
     end
 end
 
@@ -543,7 +549,7 @@ end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.4.1 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.4.2 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
@@ -573,6 +579,7 @@ vise.on_tick(function(dt: number)
     if not near then
         if wasNear then
             probed = false
+            toldRestored = false -- re-announce if the player comes back (jasons-house resets its told flags here too)
             discovered, setsScanned = {}, {}
         end
         wasNear = false
