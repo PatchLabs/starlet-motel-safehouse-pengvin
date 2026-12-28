@@ -2,21 +2,23 @@
 """Own-StarletMotel.py -- hand the Starlet Motel (Port Gellhorn) back as an
 owned safehouse property for GTA VI story saves on Linux under PengVIn.
 
-Part of "Starlet Motel Safehouse - Restored, post-Chapter 2".
-GPL-3.0-or-later (see LICENSE at the repository root).
+Part of Starlet Motel Safehouse, an independent implementation of the Starlet
+Motel safehouse concept (see THIRD-PARTY.md for the full attribution, which
+runs through the community save-format research lineage and the jh-savepack
+port chain). GPL-3.0-or-later (see LICENSE at the repository root).
 
 This file is original work: the code, the comments and every message below
 were written for this tool. What it reuses are facts about the game's save
 files -- the JSAV container layout, the inventory section and its column
 keys, the property and estate identifiers -- documented by the community
-save-format research lineage (Save Garage / Astra XO and their forks; see
-THIRD-PARTY.md). The one external component it drives is jh-savepack
+save-format research lineage (see THIRD-PARTY.md) and our own analysis of
+the Starlet Motel. The one external component it drives is jh-savepack
 (GPL-3.0), the decrypt/encrypt helper credited in THIRD-PARTY.md.
 
 Changes made to the save you pick — and nothing else:
   1. Gives Lucia the motel as an owned inventory property: property id
-     0x2bfc1c7d placed under the property_storage container. The motel has no
-     separate parking or garage containers, so exactly one row is added.
+     0x2bfc1c7d placed under the property_storage container. The motel has
+     no separate parking or garage containers, so exactly one row is added.
   2. Sets the ownership bit (0x67d26872) inside the motel's estate entry
      (0x25dab739) from off (0) to on (1), turning the "lost safehouse"
      state into "owned". The estate column 0x8c060170 (which is 1) stays
@@ -27,6 +29,10 @@ boarded-up motel, room 06 lost). On any other save it stops with a clear
 message and writes nothing.
 
 How it stays safe:
+  * The edit itself is a pure bytes-to-bytes function: the decrypted save is
+    loaded into memory, checked against the layout this tool understands, and
+    rewritten only when every check passes. Anything unexpected raises before
+    a single byte reaches the disk.
   * The save is decrypted and re-encrypted by jh-savepack, a GPL-3.0 C port of
     the save packer (built from tools/source/ next to this tool if needed). It
     runs the game_scarlett_master.exe already on this machine — no separate
@@ -56,14 +62,16 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 # ---------------------------------------------------------------------------
 # Save-format facts.
 #
 # The identifiers and layout constants below describe the GTA VI (VODKA) save
-# container and inventory. They are facts about the game's files, documented by
-# the community save-format research lineage (see THIRD-PARTY.md); none of them
-# comes from another project's tool.
+# container and inventory. They are facts about the game's files, documented
+# by the community save-format research lineage and our own analysis of the
+# Starlet Motel (see THIRD-PARTY.md); none of them comes from another
+# project's tool code.
 # ---------------------------------------------------------------------------
 
 TITLE_ID = '7952987A'            # PengVIn title id; saves live under <data>/<id>/saves
@@ -87,17 +95,41 @@ FLAG_COL = '$0x63b44f39'
 ITEMS_COL = '$0xabb1e011'
 PARENTS_COL = '$0xd558e4da'
 
-# The motel's estate entry, in each state we care about.
+# The motel's estate entry, in each state we care about. Flag 0 is the
+# lost-safehouse state (boarded up, room 06 lost); flag 1 is the owned state.
 ESTATE_KEY = '"$key":"0x25dab739"'                      # any state
-ESTATE_LOST = '{"$key":"0x25dab739","$0x67d26872":0,'   # lost-safehouse state (flag 0)
+ESTATE_LOST = '{"$key":"0x25dab739","$0x67d26872":0,'   # lost state (flag 0)
 ESTATE_LOST_OLD = '{"$key":"0x25dab739","$0x67d26872":0,"$0x8c060170":1}'
 ESTATE_LOST_NEW = '{"$key":"0x25dab739","$0x67d26872":1,"$0x8c060170":1}'
 
-# A freshly allocated row id is placed this far above the highest id seen in
-# the id pools, so it cannot collide with anything the game has written.
-ID_GAP = 1000
+# The JSAV container always ends with this marker (then zero padding up to a
+# 16-byte boundary); a save ending differently is not a layout we recognize.
+TAIL_MARKER = b']\r\n}'
 
 DIGITS = frozenset('0123456789')
+
+
+class LayoutError(Exception):
+    """The save does not have the layout this tool understands. Raised before
+    anything is written; the message names what went wrong."""
+
+
+class MotelStatus(NamedTuple):
+    """What a read-only look at one save says about the motel. readable=False
+    means the save could not be read or parsed -- unknown, not absent."""
+    readable: bool
+    owns_property: bool   # the motel property row is in the inventory
+    estate_lost: bool     # the estate entry is still in the lost state
+
+
+class EditReport(NamedTuple):
+    """The outcome of editing one decrypted save in memory. changed=False
+    carries the note explaining why nothing was done; blob is the edited
+    container and is None exactly when nothing changed."""
+    changed: bool
+    changes: tuple[str, ...]
+    blob: bytes | None
+    note: str
 
 
 def say(msg):
@@ -165,7 +197,7 @@ def data_dirs_with_saves():
 
     remembered = load_remembered()
     if remembered and remembered.get('data'):
-        note(Path(str(remembered['data']).replace('\\', os.sep)))
+        note(Path(remembered['data']))
 
     share = Path.home() / '.local' / 'share'
     if share.is_dir():
@@ -201,29 +233,18 @@ def resolve_game_exe(spec):
         p = p / GAME_EXE_NAME
     return p if p.is_file() else None
 
-
 # ---------------------------------------------------------------------------
 # The story save slots.
 # ---------------------------------------------------------------------------
 
 def version_number(name):
     """The N of a 'vN' folder name, or None when the name is not one (v0 does
-    not count)."""
+    not count, and neither does anything else, staged or not)."""
     if len(name) < 2 or name[0] != 'v' or name[1] not in '123456789':
         return None
     if any(char not in DIGITS for char in name[1:]):
         return None
     return int(name[1:])
-
-
-def parse_version_dir(name):
-    """Split a slot-folder child name into (version number, staged flag):
-    'v17' -> (17, False), 'v17.new' -> (17, True), anything else -> None."""
-    staged = name.endswith('.new')
-    number = version_number(name[:-4] if staged else name)
-    if number is None:
-        return None
-    return number, staged
 
 
 def is_slot_name(text):
@@ -256,8 +277,8 @@ def list_save_slots(saves_root):
         for container in sorted(p for p in user.iterdir() if p.is_dir()):
             for slot_dir in sorted(p for p in container.iterdir() if p.is_dir()):
                 versions = [d for d in slot_dir.iterdir()
-                            if d.is_dir() and (parsed := parse_version_dir(d.name)) and not parsed[1]]
-                versions.sort(key=lambda d: -parse_version_dir(d.name)[0])
+                            if d.is_dir() and version_number(d.name) is not None]
+                versions.sort(key=lambda d: -version_number(d.name))
                 for version in versions:
                     manifest_file = version / 'manifest'
                     if not manifest_file.is_file():
@@ -283,12 +304,11 @@ def list_save_slots(saves_root):
                     found.append(dict(
                         name=names[0], title=title, pct=percent,
                         time=datetime.fromtimestamp(timestamp),
-                        dir=slot_dir, ver=version, n=parse_version_dir(version.name)[0],
-                        data=data_blob, head=header_blob, manifest=names))
+                        dir=slot_dir, ver=version,
+                        data=data_blob, head=header_blob))
                     break
     found.sort(key=lambda s: s['name'])
     return found
-
 
 # ---------------------------------------------------------------------------
 # jh-savepack: the GPL-3.0 decrypt/encrypt helper.
@@ -338,9 +358,12 @@ def run_packer(packer, args, must_succeed=True):
         abort('jh-savepack reported failure: ' + text)
     return ok, text
 
-
 # ---------------------------------------------------------------------------
-# Reading a save's motel state (without changing it).
+# Inventory text: locating and editing the row table's columns.
+#
+# The inventory section is JSON-ish text; each column is an array stored under
+# its "$0x..." key. The helpers below work on the raw text so every byte that
+# is not being appended is preserved exactly.
 # ---------------------------------------------------------------------------
 
 def row_table_anchor(inventory_text):
@@ -387,53 +410,6 @@ def push_value(text, key, value, start=0):
     return text[:closing] + glue + value + text[closing:]
 
 
-def motel_state(packer, game_exe, slot):
-    """Classify the motel in one save without changing it:
-    'yes'  - owns the property and the estate is no longer in the lost state;
-    'part' - the property row exists but the estate is still lost;
-    'no'   - no motel property row;
-    '?'    - the check did not complete."""
-    probe = Path(tempfile.gettempdir()) / f'starlet-probe-{os.urandom(6).hex()}.jsav'
-    try:
-        ok, _ = run_packer(packer, ['unpack', str(game_exe), str(slot['ver'] / slot['data']), str(probe)],
-                           must_succeed=False)
-        if not ok or not probe.is_file():
-            return '?'
-        blob = probe.read_bytes()
-        if blob[:4] != b'JSAV':
-            return '?'
-        section_count = read_u32(blob, 8) + read_u32(blob, 12)
-        inventory_text = None
-        estate_lost = False
-        for index in range(section_count):
-            record = 16 + 20 * index
-            offset, size = read_u32(blob, record + 12), read_u32(blob, record + 16)
-            text = blob[offset:offset + size].decode('latin-1')
-            if read_u32(blob, record) == INV_SECTION_HASH:
-                inventory_text = text
-            if ESTATE_LOST in text:
-                estate_lost = True
-        if inventory_text is None:
-            return '?'
-        anchor = row_table_anchor(inventory_text)
-        items = column_rows(inventory_text, ITEM_COL, anchor)
-        slot_ids = column_rows(inventory_text, SLOT_COL, anchor)
-        if len(items) != len(slot_ids):
-            return '?'
-        for item_id, slot_id in zip(items, slot_ids):
-            if item_id == MOTEL_PROPERTY and slot_id == SLOTID_PROPERTY:
-                return 'part' if estate_lost else 'yes'
-        return 'no'
-    except Exception:
-        return '?'
-    finally:
-        probe.unlink(missing_ok=True)
-
-
-# ---------------------------------------------------------------------------
-# The edit itself.
-# ---------------------------------------------------------------------------
-
 def collect_id_pool(section_text, *column_keys):
     """Every id listed in the int64_array pools of the given inventory columns.
     The pools hold the ids the game has already handed out, so a freshly
@@ -453,53 +429,192 @@ def collect_id_pool(section_text, *column_keys):
     return ids
 
 
-def apply_motel_edit(input_jsav, output_jsav):
-    """Edit the decrypted save, returning a description of the changes, or None
-    if there was nothing to do."""
-    blob = input_jsav.read_bytes()
+def allocate_row_ids(taken, lane_high, count):
+    """First-fit allocation of <count> consecutive row ids inside the GUID lane
+    whose high word is <lane_high>.
+
+    The scan starts one above the highest low word the lane already uses and
+    walks upward; a candidate run is accepted only when every one of its ids is
+    absent from <taken> (each member is checked on its own, so a single taken
+    id inside the run just moves the scan on). Returns the list of ids, or None
+    when the lane has no run of <count> free ids left.
+    """
+    lane_max = max((gid & MASK32 for gid in taken if gid >> 32 == lane_high), default=-1)
+    for ahead in range(MASK32 - lane_max - count + 1):
+        low = lane_max + 1 + ahead
+        run = [(lane_high << 32) | (low + step) for step in range(count)]
+        if all(candidate not in taken for candidate in run):
+            return run
+    return None
+
+# ---------------------------------------------------------------------------
+# Reading a save's motel state (without changing it).
+# ---------------------------------------------------------------------------
+
+def read_motel_status(packer, game_exe, slot):
+    """Classify the motel in one save without changing it, as a MotelStatus.
+    An unpack failure, a non-JSAV blob or a parse error all read as
+    unreadable -- the save is shown as unknown, never as 'motel absent'."""
+    try:
+        with tempfile.TemporaryDirectory(prefix='starlet-status-') as work:
+            probe = Path(work) / 'probe.jsav'
+            ok, _ = run_packer(packer, ['unpack', str(game_exe), str(slot['ver'] / slot['data']), str(probe)],
+                               must_succeed=False)
+            if not ok or not probe.is_file():
+                return MotelStatus(False, False, False)
+            blob = probe.read_bytes()
+            if blob[:4] != b'JSAV':
+                return MotelStatus(False, False, False)
+            section_count = read_u32(blob, 8) + read_u32(blob, 12)
+            inventory_text = None
+            estate_lost = False
+            for index in range(section_count):
+                record = 16 + 20 * index
+                offset, size = read_u32(blob, record + 12), read_u32(blob, record + 16)
+                text = blob[offset:offset + size].decode('latin-1')
+                if read_u32(blob, record) == INV_SECTION_HASH:
+                    inventory_text = text
+                if ESTATE_LOST in text:
+                    estate_lost = True
+            if inventory_text is None:
+                return MotelStatus(False, False, False)
+            anchor = row_table_anchor(inventory_text)
+            items = column_rows(inventory_text, ITEM_COL, anchor)
+            slot_ids = column_rows(inventory_text, SLOT_COL, anchor)
+            if len(items) != len(slot_ids):
+                return MotelStatus(False, False, False)
+            owns = any(item_id == MOTEL_PROPERTY and slot_id == SLOTID_PROPERTY
+                       for item_id, slot_id in zip(items, slot_ids))
+            return MotelStatus(True, owns, estate_lost)
+    except Exception:
+        return MotelStatus(False, False, False)
+
+
+def owns_now(status):
+    """The 'already owns it' condition: readable, property listed, estate no
+    longer lost."""
+    return status.readable and status.owns_property and not status.estate_lost
+
+
+def status_mark(status):
+    """The short bracketed mark the save list shows beside a slot."""
+    if not status.readable:
+        return '[unknown]'
+    if status.owns_property:
+        return '[already owns it]' if not status.estate_lost else '[listed, estate still lost]'
+    return ''
+
+# ---------------------------------------------------------------------------
+# The JSAV container: parse it, splice edited sections back in, rebuild it.
+#
+# A JSAV file is a head, then its sections back to back (each described by a
+# 20-byte table record: hash, two reserved words, offset, size), then a fixed
+# ending. Editing replaces the text of one section and recomputes the table;
+# everything the edit does not touch is copied through byte for byte.
+# ---------------------------------------------------------------------------
+
+def load_container(blob):
+    """Split a decrypted JSAV blob into its section table records and the head
+    that precedes the first section. Raises LayoutError on a non-JSAV magic or
+    an unrecognized container ending."""
     if blob[:4] != b'JSAV':
-        abort('this is not a JSAV save file')
+        raise LayoutError('this is not a JSAV save file')
     count = read_u32(blob, 8) + read_u32(blob, 12)
-    entries = [list(struct.unpack_from('<5I', blob, 16 + 20 * i)) for i in range(count)]
+    if count == 0:
+        raise LayoutError('the container has no sections - the save layout is not recognized')
+    records = [list(struct.unpack_from('<5I', blob, 16 + 20 * index)) for index in range(count)]
+    last = records[-1]
+    if blob[last[3] + last[4]:last[3] + last[4] + 4] != TAIL_MARKER:
+        raise LayoutError('unexpected container ending - the save layout is not recognized')
+    return records, blob[:records[0][3]]
 
-    # Split the container into its pieces: everything before the first section
-    # (the head), each section, the gaps between sections, and the 4-byte tail.
-    sections, gaps = [], []
-    for index in range(count):
-        record = 16 + 20 * index
-        offset, size = read_u32(blob, record + 12), read_u32(blob, record + 16)
-        sections.append(blob[offset:offset + size].decode('latin-1'))
-        if index + 1 < count:
-            next_offset = read_u32(blob, 16 + 20 * (index + 1) + 12)
-            gaps.append(blob[offset + size:next_offset].decode('latin-1'))
-    head = blob[:entries[0][3]].decode('latin-1')
-    last = entries[-1]
-    tail_at = last[3] + last[4]
-    tail = blob[tail_at:tail_at + 4].decode('latin-1')
-    if tail != ']\r\n}':
-        abort('unexpected container ending - the save layout is not recognized')
 
-    inv_index = next((i for i in range(count) if entries[i][0] == INV_SECTION_HASH), -1)
+def save_container(blob, records, head, texts):
+    """Rebuild the container: the head, then each section in table order with
+    the original gaps kept (a None entry in <texts> keeps the original bytes),
+    then the fixed ending padded with zeros up to a 16-byte boundary, with the
+    section table patched to the new offsets and sizes."""
+    body = bytearray(head)
+    placed = []
+    previous_end = len(head)
+    for index, record in enumerate(records):
+        body += blob[previous_end:record[3]]
+        text = texts[index]
+        if text is None:
+            data = blob[record[3]:record[3] + record[4]]
+        else:
+            data = text.encode('latin-1')
+        placed.append((len(body), len(data)))
+        body += data
+        previous_end = record[3] + record[4]
+    body += TAIL_MARKER
+    # Trailer: 2 bytes plus zero padding that brings (payload + 2) up to the
+    # next 16-byte boundary.
+    span = len(body) + 2
+    body += b'\0' * (2 + (-span) % 16)
+    for index, record in enumerate(records):
+        record[3], record[4] = placed[index]
+        for field in range(5):
+            struct.pack_into('<I', body, 16 + 20 * index + 4 * field, record[field])
+    return bytes(body)
+
+
+def section_text(blob, record):
+    return blob[record[3]:record[3] + record[4]].decode('latin-1')
+
+# ---------------------------------------------------------------------------
+# The edit itself: a pure bytes-to-bytes function.
+#
+# apply_motel_edit never prints, never exits and never touches a file. Every
+# layout problem raises LayoutError before anything is written; a save that
+# simply has nothing to do comes back as an unchanged EditReport with a note.
+# The interactive shell in main() turns those into messages.
+# ---------------------------------------------------------------------------
+
+def apply_motel_edit(blob):
+    """Edit the decrypted save in memory. Returns an EditReport: changed with
+    the new container bytes and the list of changes, or unchanged with the
+    note saying why. Raises LayoutError on a save this tool does not know."""
+    records, head = load_container(blob)
+
+    inv_index = next((i for i, record in enumerate(records) if record[0] == INV_SECTION_HASH), -1)
     if inv_index < 0:
-        abort('no inventory section in this save')
-    inv = sections[inv_index]
+        raise LayoutError('no inventory section in this save')
+    inv = section_text(blob, records[inv_index])
 
     try:
         anchor = row_table_anchor(inv)
     except KeyError as missing:
-        abort(f'the inventory text has no {missing.args[0]!r} wrapper')
+        raise LayoutError(f'the inventory text has no {missing.args[0]!r} wrapper') from None
 
     try:
         guids = column_rows(inv, GUID_COL, anchor)
         items = column_rows(inv, ITEM_COL, anchor)
         slot_rows = column_rows(inv, SLOT_COL, anchor)
+        item_refs = column_rows(inv, ITEMS_COL, anchor)
         extra_lengths = {key: len(column_rows(inv, key, anchor))
                          for key in (PARENT_COL, QTY_COL, FLAG_COL)}
     except KeyError as missing:
-        abort(f'the inventory text has no {missing.args[0]!r} column')
+        raise LayoutError(f'the inventory text has no {missing.args[0]!r} column') from None
+
     lengths = [len(guids), len(items), len(slot_rows), *extra_lengths.values()]
     if len(set(lengths)) != 1:
-        abort('inventory column lengths disagree')
+        raise LayoutError('inventory column lengths disagree')
+    # ITEMS_COL is not row-aligned: it is an allocation-ordered list of
+    # (row << 4) | slot references, so a row holding several item slots appears
+    # once per slot and its length differs from the row count. A length
+    # comparison would reject every valid save; check instead that every entry
+    # points at a row that exists.
+    n_rows = len(guids)
+    for position, ref in enumerate(item_refs):
+        try:
+            row = int(ref) >> 4
+        except ValueError:
+            raise LayoutError(f'ITEMS_COL entry {position} ({ref!r}) is not a row reference - '
+                              'the save layout is not recognized') from None
+        if not 0 <= row < n_rows:
+            raise LayoutError(f'ITEMS_COL entry {position} references row {row}, but the inventory '
+                              f'has only {n_rows} rows - the save layout is not recognized')
 
     owns_motel = any(item_id == MOTEL_PROPERTY and slot_id == SLOTID_PROPERTY
                      for item_id, slot_id in zip(items, slot_rows))
@@ -508,92 +623,66 @@ def apply_motel_edit(input_jsav, output_jsav):
     # Post-Chapter-2 gate. Look for the lost-safehouse estate entry directly
     # instead of assuming the first section that mentions the estate key is the
     # one in the lost state. Only a save in that state is edited.
-    lost_index = next((i for i in range(count) if ESTATE_LOST in sections[i]), None)
-    any_key_index = next((i for i in range(count) if ESTATE_KEY in sections[i]), None)
+    lost_index = next((i for i in range(len(records)) if ESTATE_LOST in section_text(blob, records[i])), None)
+    any_key_index = next((i for i in range(len(records)) if ESTATE_KEY in section_text(blob, records[i])), None)
     if lost_index is None:
         if any_key_index is None:
-            abort('this save has no Starlet Motel estate entry (0x25dab739) - it is not a '
-                  'post-Chapter 2 save (the motel is not boarded up / lost in it). Pick a '
-                  'save from after Chapter 2.')
+            raise LayoutError('this save has no Starlet Motel estate entry (0x25dab739) - it is not a '
+                              'post-Chapter 2 save (the motel is not boarded up / lost in it). Pick a '
+                              'save from after Chapter 2.')
         if owns_motel:
-            say('')
-            say('This save already owns the Starlet Motel - there is nothing to change.')
-        else:
-            say('')
-            say('The Starlet Motel estate entry in this save is not in the lost state (its '
-                'ownership flag is not 0). Nothing to do; no save was changed.')
-        return None
-    estate_index = lost_index
+            return EditReport(False, (), None,
+                              'This save already owns the Starlet Motel - there is nothing to change.')
+        return EditReport(False, (), None,
+                          'The Starlet Motel estate entry in this save is not in the lost state '
+                          '(its ownership flag is not 0). Nothing to do; no save was changed.')
 
     changes = []
+    texts = [None] * len(records)
     if not owns_motel:
         if len(storage_hits) != 1:
-            abort(f'property_storage appears {len(storage_hits)} times in the inventory '
-                  '(expected exactly once)')
+            raise LayoutError(f'property_storage appears {len(storage_hits)} times in the inventory '
+                              '(expected exactly once)')
         storage_guid = int(storage_hits[0])
         taken = collect_id_pool(inv, GUID_COL, PARENTS_COL)
-        high = storage_guid >> 32
-        highest_low = max((gid & MASK32 for gid in taken if gid >> 32 == high), default=-1)
-        low = highest_low + ID_GAP
-        if low > MASK32:
-            abort('the id space below the storage GUID is exhausted - cannot allocate a row id')
-        new_guid = (high << 32) | low
-        if new_guid in taken:
-            abort('the allocated row id is unexpectedly present in the pools')
+        fresh_ids = allocate_row_ids(taken, storage_guid >> 32, 1)
+        if fresh_ids is None:
+            raise LayoutError('the motel GUID lane has no room left for another row id')
+        motel_guid = fresh_ids[0]
+        # One row: the motel property under property_storage. The motel has no
+        # parking/garage containers, so there is nothing else to add. The
+        # parents pool lists the new row.
         try:
             parent_pool = column_rows(inv, PARENTS_COL, anchor)
             storage_text = str(storage_guid)
             if storage_text in parent_pool:
-                parent_row = parent_pool.index(storage_text)
+                motel_parent = parent_pool.index(storage_text)
             else:
                 inv = push_value(inv, PARENTS_COL, storage_text, anchor)
-                parent_row = len(parent_pool)
-            # One row: the motel property under property_storage. The motel has no
-            # parking/garage containers, so there is nothing else to add.
-            new_row = len(guids)
-            row_values = (
-                (GUID_COL, str(new_guid)),
-                (PARENT_COL, str(parent_row)),
-                (ITEM_COL, MOTEL_PROPERTY),
-                (SLOT_COL, SLOTID_PROPERTY),
-                (QTY_COL, '1'),
-                (FLAG_COL, 'false'),
-                (ITEMS_COL, str((new_row << 4) | 1)),
-            )
-            for column, value in row_values:
-                inv = push_value(inv, column, value, anchor)
+                motel_parent = len(parent_pool)
+            first_row = len(guids)
+            inv = push_value(inv, GUID_COL, str(motel_guid), anchor)
+            inv = push_value(inv, PARENT_COL, str(motel_parent), anchor)
+            inv = push_value(inv, ITEM_COL, MOTEL_PROPERTY, anchor)
+            inv = push_value(inv, SLOT_COL, SLOTID_PROPERTY, anchor)
+            inv = push_value(inv, QTY_COL, '1', anchor)
+            inv = push_value(inv, FLAG_COL, 'false', anchor)
+            inv = push_value(inv, ITEMS_COL, str((first_row << 4) | 1), anchor)
         except KeyError as missing:
-            abort(f'the inventory text has no {missing.args[0]!r} column, or its array '
-                  'is malformed - the save layout is not recognized')
-        sections[inv_index] = inv
+            raise LayoutError(f'the inventory text has no {missing.args[0]!r} column, or its array '
+                              'is malformed - the save layout is not recognized') from None
+        texts[inv_index] = inv
         changes.append('inventory row added for the motel property')
 
-    if ESTATE_LOST_OLD in sections[estate_index]:
-        sections[estate_index] = sections[estate_index].replace(ESTATE_LOST_OLD, ESTATE_LOST_NEW)
+    estate_text = texts[lost_index] if texts[lost_index] is not None else section_text(blob, records[lost_index])
+    if ESTATE_LOST_OLD in estate_text:
+        texts[lost_index] = estate_text.replace(ESTATE_LOST_OLD, ESTATE_LOST_NEW)
         changes.append('estate ownership flag flipped')
     else:
-        abort('the estate entry is in the lost state but column 0x8c060170 is not 1 - '
-              'unexpected layout, leaving it alone.')
+        raise LayoutError('the estate entry is in the lost state but column 0x8c060170 is not 1 - '
+                          'unexpected layout, leaving it alone.')
 
-    # Rebuild the JSAV container.
-    body = head
-    for index in range(count):
-        entries[index][3] = len(body)
-        entries[index][4] = len(sections[index])
-        body += sections[index]
-        if index + 1 < count:
-            body += gaps[index]
-    body += tail
-    # Trailer: 2 bytes plus zero padding that brings (payload + 2) up to the
-    # next 16-byte boundary.
-    payload_span = len(body) + 2
-    out = bytearray((body + '\0' * (2 + (-payload_span) % 16)).encode('latin-1'))
-    for index in range(count):
-        for field in range(5):
-            struct.pack_into('<I', out, 16 + 20 * index + 4 * field, entries[index][field])
-    output_jsav.write_bytes(out)
-    return ', '.join(changes)
-
+    return EditReport(True, tuple(changes), save_container(blob, records, head, texts), '')
 
 def file_digest(path):
     digest = hashlib.sha256()
@@ -604,24 +693,60 @@ def file_digest(path):
 
 
 # ---------------------------------------------------------------------------
-# Main.
+# The game-running guard.
 # ---------------------------------------------------------------------------
 
+def own_process_tree():
+    """This tool's pid plus every ancestor pid. The command line that started
+    the tool carries the game's path (e.g. via --game) and must not count as
+    the game itself running."""
+    pids = set()
+    current = os.getpid()
+    for _ in range(64):
+        pids.add(current)
+        try:
+            # /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may contain
+            # spaces and parentheses, so split after the last ')'.
+            fields_after_comm = Path(f'/proc/{current}/stat').read_text().rsplit(')', 1)[1].split()
+            parent = int(fields_after_comm[1])
+        except (OSError, IndexError, ValueError):
+            break
+        if parent <= 1 or parent in pids:
+            break
+        current = parent
+    return pids
+
+
 def running_game_process():
-    """Return the command line of a running game process, or None."""
-    own_pid = os.getpid()
+    """Return the command line of a running game process, or None. Any
+    process whose command line mentions the game executable or VODKA counts,
+    except this tool's own process tree. On Linux the title also comes up
+    through PengVIn as 'pengvin title ...' (a memfd handoff, so the game
+    executable name appears nowhere in that argv) or 'pengvin run ...';
+    those count too. 'pengvin gui' alone is the mod browser, not the game,
+    and does not count."""
+    mine = own_process_tree()
     for proc in Path('/proc').iterdir():
-        if not proc.name.isdigit() or int(proc.name) == own_pid:
+        if not proc.name.isdigit() or int(proc.name) in mine:
             continue
         try:
-            blob = (proc.joinpath('cmdline').read_bytes().decode('utf-8', 'replace') + ' ' +
-                    proc.joinpath('comm').read_text(encoding='utf-8', errors='replace')).lower()
+            raw = proc.joinpath('cmdline').read_bytes()
+            comm = proc.joinpath('comm').read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
+        argv = [part for part in raw.decode('utf-8', 'replace').split('\0') if part]
+        blob = (' '.join(argv) + ' ' + comm).lower()
         if 'game_scarlett_master' in blob or 'vodka' in blob:
+            return blob.strip()
+        if (len(argv) >= 2 and argv[0].rsplit('/', 1)[-1].lower() == 'pengvin'
+                and argv[1].lower() in ('title', 'run')):
             return blob.strip()
     return None
 
+
+# ---------------------------------------------------------------------------
+# Main: the interactive shell around the pure edit.
+# ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
@@ -694,9 +819,9 @@ def main():
             pass
 
     packer = find_packer(args.packer)
-    say(f'Save folder    : {saves_root}')
+    say(f'Save folder: {saves_root}')
     say(f'Game executable: {game_path}')
-    say(f'Save packer    : {packer}')
+    say(f'Save packer: {packer}')
 
     slots = list_save_slots(saves_root)
     if not slots:
@@ -706,25 +831,26 @@ def main():
         say('')
         print(f'Scanning your {len(slots)} saves for existing motel ownership', end='', flush=True)
         for s in slots:
-            s['motel'] = motel_state(packer, game_path, s)
+            s['motel'] = read_motel_status(packer, game_path, s)
             print('.', end='', flush=True)
         print('\n')
         say('Story saves found:')
         green = '\033[32m' if sys.stdout.isatty() else ''
         reset = '\033[0m' if green else ''
         for i, s in enumerate(slots, 1):
-            mark = {'yes': '[already owns it]', 'part': '[listed, estate still lost]',
-                    '?': '[unknown]'}.get(s['motel'], '')
-            line = (f'  {i:2}. {s["name"]}  {s["title"]:<40} {s["pct"]:5.1f}%  '
-                    f'{s["time"]:%Y-%m-%d %H:%M}  {mark}')
-            say(green + line + reset if s['motel'] == 'yes' else line)
+            line = (f'  {i}. {s["name"]} - {s["title"]} - {s["pct"]:.1f}% '
+                    f'- {s["time"]:%Y-%m-%d %H:%M}')
+            mark = status_mark(s['motel'])
+            if mark:
+                line += f' - {mark}'
+            say(green + line + reset if owns_now(s['motel']) else line)
         say('')
         say('Note: on startup the game loads the newest save (usually the autosave). '
             'Select that one here, or select any save and load it later from the '
             'in-game Load menu.')
         if args.yes:
             candidates = [s for s in sorted(slots, key=lambda s: -s['time'].timestamp())
-                          if s['motel'] != 'yes']
+                          if not owns_now(s['motel'])]
             if not candidates:
                 abort('all listed saves already own the motel')
             s = candidates[0]
@@ -758,23 +884,30 @@ def main():
 
         old_data = s['ver'] / s['data']
         old_head = s['ver'] / s['head']
-        in_jsav, out_jsav = work / 'in.jsav', work / 'out.jsav'
+        plain_jsav, edited_jsav = work / 'plain.jsav', work / 'edited.jsav'
         say('Decrypting with the save packer...')
-        run_packer(packer, ['unpack', str(game_path), str(old_data), str(in_jsav)])
+        run_packer(packer, ['unpack', str(game_path), str(old_data), str(plain_jsav)])
 
-        say('Editing...')
-        changes = apply_motel_edit(in_jsav, out_jsav)
-        if changes is None:
-            sys.exit(0)  # nothing to do; the finally below removes the work folder
-        say('Applied changes: ' + changes)
+        say('Editing in memory...')
+        try:
+            report = apply_motel_edit(plain_jsav.read_bytes())
+        except LayoutError as problem:
+            abort(str(problem))
+        if not report.changed:
+            say('')
+            say(report.note)
+            return  # nothing to do; the finally below removes the work folder
+        say('Applied changes: ' + ', '.join(report.changes))
+        edited_jsav.write_bytes(report.blob)
 
         # Re-encrypt, verify the round trip, then publish as a new version.
-        new_data, new_head, back_jsav = work / 'new0', work / 'new1', work / 'back.jsav'
+        packed_data, packed_head = work / 'packed0', work / 'packed1'
         say('Re-encrypting the edited save...')
-        run_packer(packer, ['pack', str(game_path), str(out_jsav), str(old_data), str(old_head),
-                            str(new_data), str(new_head)])
-        run_packer(packer, ['unpack', str(game_path), str(new_data), str(back_jsav)])
-        if file_digest(out_jsav) != file_digest(back_jsav):
+        run_packer(packer, ['pack', str(game_path), str(edited_jsav), str(old_data), str(old_head),
+                            str(packed_data), str(packed_head)])
+        readback = work / 'readback.jsav'
+        run_packer(packer, ['unpack', str(game_path), str(packed_data), str(readback)])
+        if file_digest(edited_jsav) != file_digest(readback):
             abort('the re-encrypted save failed its read-back comparison')
         say('Read-back check: bytes are identical.')
 
@@ -784,9 +917,9 @@ def main():
         highest = 0
         for child in s['dir'].iterdir():
             if child.is_dir():
-                parsed = parse_version_dir(child.name)
-                if parsed:
-                    highest = max(highest, parsed[0])
+                number = version_number(child.name)
+                if number is not None:
+                    highest = max(highest, number)
         nn = highest + 1
         staging = s['dir'] / f'.staging-{stamp}'
         final = s['dir'] / f'v{nn}'
@@ -794,9 +927,9 @@ def main():
         for f in s['ver'].iterdir():
             if f.is_file():
                 shutil.copy2(f, staging / f.name)
-        shutil.copy2(new_data, staging / s['data'])
-        shutil.copy2(new_head, staging / s['head'])
-        if file_digest(staging / s['data']) != file_digest(new_data):
+        shutil.copy2(packed_data, staging / s['data'])
+        shutil.copy2(packed_head, staging / s['head'])
+        if file_digest(staging / s['data']) != file_digest(packed_data):
             shutil.rmtree(staging, ignore_errors=True)
             staging = None
             abort('the staged copy failed its checksum - nothing was published')
@@ -805,10 +938,10 @@ def main():
         say('')
         say(f"Finished. {s['name']} now owns the Starlet Motel. New version: {final}")
         say(f"Start the game and load '{s['title']}'. To undo, restore the backup taken "
-            f"at {backup}.")
+            f'at {backup}.')
         say("(Don't delete the version folders by hand: PengVIn prunes older save versions "
-            f"when it launches, so deleting the new folder {final.name} after a launch "
-            "can leave the save slot empty.)")
+            f'when it launches, so deleting the new folder {final.name} after a launch '
+            'can leave the save slot empty.)')
     finally:
         # Success, abort() or an exception: leave no debris behind - the work
         # folder (unless --keep-work) and the staging folder, if we died before

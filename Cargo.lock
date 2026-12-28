@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "starlet-motel"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "pengvin-mod",
  "vise-bridge",
