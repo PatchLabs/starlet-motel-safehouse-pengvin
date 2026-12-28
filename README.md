@@ -1,30 +1,35 @@
 # Starlet Motel Safehouse — PengVIn port (Linux)
 
 Restores the Starlet Motel in Port Gellhorn as a working safehouse (room 06) for Jason and Lucia
-after Chapter 2, on Linux through [PengVIn](https://github.com/PatchLabs) and
-[VISE](https://github.com/letilav0) (the Luau scripting runtime).
+after Chapter 2, on Linux through [PengVIn](https://radicle.network/nodes/iris.radicle.network/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b) and
+[VISE](https://github.com/letilav0/VISE) (the Luau scripting runtime).
 
-In a post-Chapter-2 save the motel is boarded up and room 06 is lost. This mod clears the
-boarded-up look, unlocks the doors, and gives the motel back as a safehouse — map icon, bed
-(sleep +8 h) and wardrobe (3 outfits) — for both characters.
+In a post-Chapter-2 save the motel is boarded up and room 06 is lost. Two pieces work together:
+the script clears the boarded-up look and unlocks the doors, while the ownership tool hands the
+property back to your save so the game's own safehouse system provides it — map icon, bed,
+wardrobe and exterior lighting — for both characters.
 
 ## How it works
 
 - **Ownership (save edit):** `tools/Own-StarletMotel.py` flips the motel's estate ownership flag and
   adds the property to your inventory, so the game treats it as your native safehouse — its own map
-  icon, exterior lighting and interior then work.
+  icon, bed, wardrobe, exterior lighting and interior then work.
 - **Visual restore (script):** near the motel the script swaps the boarded-up IPL state for the
   restored one (`lo_int1_01_boarded_windows` → `lo_int1_01_intact_windows`), so the boards and tape
-  come off and the windows are intact. It re-asserts this while you're nearby, so it survives cell
-  reloads, fast travel and relogs.
-- **Safehouse function:** bed/sleep and wardrobe prompts at room 06 (also the fallback when the
-  property isn't owned).
+  come off and the windows are intact, and unlocks the motel's doors. It only acts on saves where
+  the boarded-up state is actually present, holds off while a story mission is running, and
+  re-asserts while you're nearby, so it survives cell reloads, fast travel and relogs.
+- **Safehouse function:** comes from the game itself — once the tool has handed the property back,
+  the native safehouse system provides the map icon, bed, wardrobe and lighting. The script adds
+  none of these itself.
 
-## Controls
+## Disabling & removal
 
-- **Ctrl+Shift+F7** — toggle the mod on/off (turning it off re-boards the site).
-- **Ctrl+Shift+F12** — turn the mod off for the session. To remove it cleanly: turn it off,
-  **save**, quit, then uninstall — the safehouse icon goes away with it.
+The mod has no hotkeys. To turn it off, disable it in PengVIn's mod list (or set `ENABLED = false`
+at the top of `starlet-motel/scripts/starlet_motel_safehouse.luau`). To remove the script: disable
+it, **save**, quit, then run `./uninstall.sh`. The save edit is independent of the script — the
+game keeps the motel as your property until you delete the save version the tool created (see
+[Own-StarletMotel](#own-starletmotel) below).
 
 ## Install
 
@@ -52,7 +57,8 @@ standalone with a Rust 1.100.x toolchain. The `.so` is only a bridge that tells 
 `tools/Own-StarletMotel.py` restores the motel in a story save so the game's own safehouse system
 recognises it. It changes exactly two things: adds the motel to Lucia's inventory as an owned
 property (`0x2bfc1c7d`), and flips the motel's estate entry (`0x25dab739`) ownership flag
-(`0x67d26872`) from 0 to 1.
+(`0x67d26872`) from 0 to 1. It only works on post-Chapter-2 saves (motel boarded up, room 06
+lost); on anything else it stops with a clear message and writes nothing.
 
 ```sh
 python3 tools/Own-StarletMotel.py            # list your saves, pick one
@@ -74,20 +80,32 @@ vise-bridge/                vendored VISE registration bridge crate
 starlet-motel/
   mod.toml                  PengVIn mod manifest (requires = ["vise"])
   src/lib.rs                bridge (GenericViseMod, NAME = "starlet-motel")
-  scripts/starlet_motel_safehouse.luau   the mod: restore + safehouse
+  scripts/starlet_motel_safehouse.luau   the mod: IPL restore + door unlock
 tools/
   Own-StarletMotel.py       save-ownership tool (estate flag + inventory property)
   jh-savepack, source/      GPL-3.0 save packer (decrypt/encrypt with your game exe)
+THIRD-PARTY.md              bundled-component licences
 install.sh / uninstall.sh
 ```
 
 ## Credits
 
-- **Jason's House** PengVIn mod and its `Own-JasonsHouse` tool — the GPL-3.0 save format, restore
-  pattern and ownership mechanism this builds on (`tools/` ships the adapted `jh-savepack`, GPL-3.0).
-- **VISE** (letilav0) and **PengVIn** — the Linux mod host and Luau runtime this runs through.
+- **Jason's House** PengVIn mod by extralifemike
+  ([jasons-house-safehouse](https://github.com/extralifemike/jasons-house-safehouse)) and its
+  `Own-JasonsHouse` tool — the GPL-3.0 save format, restore pattern and ownership mechanism this
+  builds on. Its save packer (`tools/`, shipped here as `jh-savepack` + `tools/source/`) is a C
+  port of the packer from [GTA6SaveEditor, Xbox (VODKA) edition](https://github.com/quzopl/astraxo-gta6-save-editor),
+  based on [Astra XO](https://github.com/jazzbuzz/astraxo-gta6-save-editor) by JazzBuzz and
+  [Save Garage](https://github.com/NotHGM/save-garage) by NotHGM — GPL-3.0 like the original
+  (`tools/LICENSE-GPL-3.0.txt`).
+- **VISE** by letilav0 ([github.com/letilav0/VISE](https://github.com/letilav0/VISE), MIT) — the
+  Luau runtime this runs through; its clean-room compatibility headers are vendored under
+  `vise-bridge/sdk` (notice: `LICENSE-VISE-MIT.txt`).
+- **PengVIn** — the Linux mod host (official repo on Radicle).
+
+See [THIRD-PARTY.md](THIRD-PARTY.md) for the full component list.
 
 ## License
 
-GPL-3.0-or-later (see `LICENSE`). This project is independent and has no affiliation with
-Rockstar Games or Take-Two Interactive.
+GPL-3.0-or-later (see `LICENSE`; bundled components: [THIRD-PARTY.md](THIRD-PARTY.md)). This
+project is independent and has no affiliation with Rockstar Games or Take-Two Interactive.
