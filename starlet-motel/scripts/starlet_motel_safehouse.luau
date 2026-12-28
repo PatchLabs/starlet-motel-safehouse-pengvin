@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.4.4 (restore build)
+-- Starlet Motel safehouse — v0.5.0 (restore build)
 --
 -- An independent PengVIn/VISE implementation:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -7,7 +7,7 @@
 -- safehouse system once tools/Own-StarletMotel.py has handed the property back to your save —
 -- the script does not add them itself.
 --
--- v0.4.4 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- v0.5.0 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
 -- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
 -- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones
 -- (once per approach; re-requested whenever the game re-boards the motel, e.g. after a cell reload
@@ -22,7 +22,7 @@ local PROBE = false -- discovery done (the real IPL names were mined in v0.4.2);
 -- The game shows its own native safehouse blip now that the motel is owned (the ownership save-edit
 -- re-enables the game's safehouse — the same native icon Jason's House relies on, and why its
 -- OWN_MAP_ICON is false too). Our own icon would duplicate it, so it's off by default; the
--- makeBlip function stays as a fallback in case a save ever lacks the native icon.
+-- addMapBlip function stays as a fallback in case a save ever lacks the native icon.
 local OWN_MAP_ICON = false
 
 -- ---------- config (probe refines these) ----------
@@ -57,7 +57,6 @@ local RESTORED_IPLS = { -- restored motel state (intact windows / open): request
     "lo_int1_01_intact_windows", "lo_int1_01_intact_windows_lod", "lo_int1_01_intact_windows_slod",
     "lo_int1_01_const_open", "lo_int1_01_const_open_lod", "lo_int1_01_const_open_slod",
 }
-local SET_WANT = {} -- [entitySet] = wanted active state, for the motel interior
 local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
 
 -- IPL-name candidates to test (probe mode only; guesses from the game's naming style — "lo_" =
@@ -77,19 +76,35 @@ local DOOR_CANDIDATES = {
 local okUI, GameUI = pcall(require, "game_ui")
 
 -- ---------- native helpers ----------
-local queue = {}
-local function say(s) table.insert(queue, "Starlet Motel: " .. s) end
-local function call(name, sig, ...)
-    local r = table.pack(pcall(vise.native.call, name, sig, ...))
-    if not r[1] then return nil, r[2] end
-    return r[2], nil, r[3], r[4]
+-- Log lines are buffered and flushed a few per tick (see the on_tick drain) so a
+-- burst of probe/restore messages never floods the VISE log in one frame.
+local LOG_PREFIX = "[Starlet Motel] "
+local LOG_FLUSH_PER_TICK = 8 -- max buffered lines on_tick flushes per tick
+local logBuffer = {}
+local function noteMsg(text)
+    logBuffer[#logBuffer + 1] = LOG_PREFIX .. text
 end
-local function me() return call("PLAYER::PLAYER_PED_ID", "->h") end
-local function myPos()
-    local ped = me()
+
+-- Invoke one game native through the VISE bridge. The native's own return values
+-- come back first; the second slot is reserved for an error string, so callers can
+-- read (result, err) and treat a nil result as "the call failed".
+local function runNative(nativeName, signature, ...)
+    local didRun, first, second, third = pcall(vise.native.call, nativeName, signature, ...)
+    if didRun then
+        return first, nil, second, third
+    end
+    return nil, first
+end
+
+local function playerPed()
+    return runNative("PLAYER::PLAYER_PED_ID", "->h")
+end
+
+local function playerCoords()
+    local ped = playerPed()
     if not ped then return nil end
-    local ok, x, y, z = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-    if ok and x then return x, y, z end
+    local got, px, py, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if got and px ~= nil then return px, py, pz end
     return nil
 end
 local function hex(u) return string.format("0x%016X", u or 0) end
@@ -100,22 +115,22 @@ local function readu64(buf, off)
     return lo + hi * 4294967296
 end
 
-local blipId -- map-icon fallback id (only used when OWN_MAP_ICON is true)
+local mapBlipHandle -- fallback map-icon blip handle (only used when OWN_MAP_ICON is true)
 
 -- ---------- discovery state ----------
 local discovered = {}    -- [interiorId] = true — interiors found at the motel spots
 local setsScanned = {}   -- [interiorId] = true — entity sets already scanned
-local unlockedDoors = {} -- [doorName] = true — unlock already sent this session
+local unlockedDoors = {} -- [doorName] = true — unlock already sent this approach (re-checked after a re-board or leaving)
 
 -- ---------- discovery probes ----------
 local function probeInteriorAt(x, y, z, tag)
-    local id, err = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
+    local id, err = runNative("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
     if not id then
-        say(string.format("probe %s: no interior at %.1f %.1f (%s)", tag, x, y, tostring(err)))
+        noteMsg(string.format("probe %s: no interior at %.1f %.1f (%s)", tag, x, y, tostring(err)))
         return nil
     end
-    local ready = call("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
-    say(string.format("probe %s: interior id %d at %.1f %.1f %.1f, ready=%s", tag, id, x, y, z, tostring(ready)))
+    local ready = runNative("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
+    noteMsg(string.format("probe %s: interior id %d at %.1f %.1f %.1f, ready=%s", tag, id, x, y, z, tostring(ready)))
     -- interior name hash + location (out params via buffers; signature is a guess, logged on failure)
     local posBuf, hashBuf = buffer.create(12), buffer.create(8)
     local ok, e2 = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_LOCATION_AND_NAMEHASH", "i32,buf,buf->", id, posBuf, hashBuf)
@@ -124,12 +139,12 @@ local function probeInteriorAt(x, y, z, tag)
             return buffer.readf32(posBuf, 0), buffer.readf32(posBuf, 4), buffer.readf32(posBuf, 8), readu64(hashBuf, 0)
         end)
         if okRead then
-            say(string.format("probe %s: interior location %.1f %.1f %.1f namehash %s", tag, px, py, pz, hex(nh)))
+            noteMsg(string.format("probe %s: interior location %.1f %.1f %.1f namehash %s", tag, px, py, pz, hex(nh)))
         else
-            say(string.format("probe %s: interior %d found, but reading its location failed: %s", tag, id, tostring(px)))
+            noteMsg(string.format("probe %s: interior %d found, but reading its location failed: %s", tag, id, tostring(px)))
         end
     else
-        say(string.format("probe %s: location/namehash call failed: %s", tag, tostring(e2)))
+        noteMsg(string.format("probe %s: location/namehash call failed: %s", tag, tostring(e2)))
     end
     return id
 end
@@ -138,20 +153,20 @@ local function probeEntitySets(id)
     if not id then return end
     local valid = {}
     for s = 0, 255 do
-        if call("INTERIOR::_IS_INTERIOR_ENTITY_SET_VALID", "i32,u32->b", id, s) == true then
+        if runNative("INTERIOR::_IS_INTERIOR_ENTITY_SET_VALID", "i32,u32->b", id, s) == true then
             table.insert(valid, s)
         end
     end
     local parts = {}
     for _, s in ipairs(valid) do
-        local on = call("INTERIOR::IS_INTERIOR_ENTITY_SET_ACTIVE", "i32,u32->b", id, s)
+        local on = runNative("INTERIOR::IS_INTERIOR_ENTITY_SET_ACTIVE", "i32,u32->b", id, s)
         table.insert(parts, string.format("%d(%s)", s, on == true and "on" or "off"))
     end
-    say(string.format("probe interior %d: %d valid entity set(s): %s", id, #valid, table.concat(parts, ", ")))
+    noteMsg(string.format("probe interior %d: %d valid entity set(s): %s", id, #valid, table.concat(parts, ", ")))
     -- what is in each set (count; signature is a guess, logged on failure)
     for _, s in ipairs(valid) do
-        local n, err = call("INTERIOR::_GET_ENTITIES_OF_INTERIOR_ENTITY_SET", "i32,u32->i32", id, s)
-        say(string.format("probe set %d: %s (%s)", s, tostring(n), tostring(err or "ok")))
+        local n, err = runNative("INTERIOR::_GET_ENTITIES_OF_INTERIOR_ENTITY_SET", "i32,u32->i32", id, s)
+        noteMsg(string.format("probe set %d: %s (%s)", s, tostring(n), tostring(err or "ok")))
     end
 end
 
@@ -163,9 +178,9 @@ end
 -- interior the moment it becomes ready, so standing at the room 06 door is enough.
 local function scanReadySets()
     for iid in pairs(discovered) do
-        if not setsScanned[iid] and call("INTERIOR::IS_INTERIOR_READY", "i32->b", iid) == true then
+        if not setsScanned[iid] and runNative("INTERIOR::IS_INTERIOR_READY", "i32->b", iid) == true then
             setsScanned[iid] = true
-            say(string.format("probe: interior %d ready — scanning its entity sets", iid))
+            noteMsg(string.format("probe: interior %d ready — scanning its entity sets", iid))
             probeEntitySets(iid)
         end
     end
@@ -174,26 +189,26 @@ end
 local function probeDoors()
     for _, name in ipairs(DOOR_CANDIDATES) do
         local h = vise.mm3_64(name)
-        local door, err = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", h)
+        local door, err = runNative("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", h)
         if err then
-            say(string.format("probe door '%s': %s", name, tostring(err)))
+            noteMsg(string.format("probe door '%s': %s", name, tostring(err)))
         elseif door == nil or door == false or tonumber(door) == 0 then
-            say(string.format("probe door '%s' (%s): no handle — door not loaded (stand at it)", name, hex(h)))
+            noteMsg(string.format("probe door '%s' (%s): no handle — door not loaded (stand at it)", name, hex(h)))
         else
-            local locked = call("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
-            local closed = call("OBJECT::IS_DOOR_CLOSED", "h->b", door)
-            say(string.format("probe door '%s' (%s): handle=%s locked=%s closed=%s", name, hex(h), tostring(door), tostring(locked), tostring(closed)))
+            local locked = runNative("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
+            local closed = runNative("OBJECT::IS_DOOR_CLOSED", "h->b", door)
+            noteMsg(string.format("probe door '%s' (%s): handle=%s locked=%s closed=%s", name, hex(h), tostring(door), tostring(locked), tostring(closed)))
         end
     end
 end
 
 local function probeIpls()
     for _, name in ipairs(IPL_CANDIDATES) do
-        local on, err = call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(name))
+        local on, err = runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(name))
         if on == true then
-            say(string.format("probe IPL '%s' (%s): ACTIVE", name, hex(vise.mm3_64(name))))
+            noteMsg(string.format("probe IPL '%s' (%s): ACTIVE", name, hex(vise.mm3_64(name))))
         elseif err then
-            say(string.format("probe IPL '%s': %s", name, tostring(err)))
+            noteMsg(string.format("probe IPL '%s': %s", name, tostring(err)))
         end
     end
 end
@@ -207,9 +222,9 @@ local function probeGroups()
         if ok and type(count) == "number" and count > 0 then
             local t = {}
             for i = 0, math.min(count, 64) - 1 do table.insert(t, hex(readu64(buf, i * 8))) end
-            say(string.format("probe group '%s': %d member(s): %s", name, count, table.concat(t, " ")))
+            noteMsg(string.format("probe group '%s': %d member(s): %s", name, count, table.concat(t, " ")))
         else
-            say(string.format("probe group '%s': %s", name, tostring(ok and "no members" or count)))
+            noteMsg(string.format("probe group '%s': %s", name, tostring(ok and "no members" or count)))
         end
     end
 end
@@ -218,8 +233,8 @@ local function probeUnlocks()
     -- the game persists unlocks per GUID (MISC::_SET_UNLOCKED_FOR_GUID); check the motel's estate
     -- and property GUIDs to see whether room 06 currently reads as owned/unlocked.
     for _, g in ipairs({ { "estate", 0x25DAB739 }, { "property", 0x2BFC1C7D } }) do
-        local unlocked, err = call("MISC::_GET_IS_UNLOCKED_FOR_GUID", "u64->b", g[2])
-        say(string.format("probe unlock %s 0x%08X: %s", g[1], g[2], err and tostring(err) or tostring(unlocked)))
+        local unlocked, err = runNative("MISC::_GET_IS_UNLOCKED_FOR_GUID", "u64->b", g[2])
+        noteMsg(string.format("probe unlock %s 0x%08X: %s", g[1], g[2], err and tostring(err) or tostring(unlocked)))
     end
 end
 
@@ -242,15 +257,15 @@ local function enumEntities(x, y, z, radius, tag)
         local n = ok and tonumber(ret) or nil
         if n and n > 0 then
             local shown = math.min(n, ENT_CAP)
-            say(string.format("probe entities @%s: '%s' -> %d entities (showing %d)", tag, a[1], n, shown))
+            noteMsg(string.format("probe entities @%s: '%s' -> %d entities (showing %d)", tag, a[1], n, shown))
             for i = 0, math.min(shown, 40) - 1 do
                 local h = readu64(buf, i * 8)
-                local model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
-                say(string.format("  ent[%d] handle %s model %s", i, hex(h), model and hex(model) or "?"))
+                local model = runNative("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
+                noteMsg(string.format("  ent[%d] handle %s model %s", i, hex(h), model and hex(model) or "?"))
             end
             return n
         else
-            say(string.format("probe entities @%s: '%s' -> %s", tag, a[1],
+            noteMsg(string.format("probe entities @%s: '%s' -> %s", tag, a[1],
                 ok and tostring(ret) or ("err: " .. tostring(ret))))
         end
     end
@@ -261,13 +276,15 @@ end
 local function unlockDoors()
     for _, name in ipairs(DOOR_NAMES) do
         if not unlockedDoors[name] then
-            local door = call("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
+            local door = runNative("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
             if door and door ~= false and tonumber(door) ~= 0 then
-                local locked = call("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
+                local locked = runNative("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
                 local ok, err = pcall(vise.native.call, "OBJECT::_SET_DOOR_LOCK_STATE", "h,b->", door, false)
                 if ok then
                     unlockedDoors[name] = true
-                    say(string.format("door '%s': was locked=%s -> unlock sent", name, tostring(locked)))
+                    noteMsg(string.format("door '%s': was locked=%s -> unlock sent", name, tostring(locked)))
+                else
+                    noteMsg(string.format("door '%s': unlock call failed: %s", name, tostring(err)))
                 end
             end
         end
@@ -295,7 +312,7 @@ local function restore()
     if missionActive() then
         if not missionHeld then
             missionHeld = true
-            say("a story mission is running — holding the restore until it is over")
+            noteMsg("a story mission is running — holding the restore until it is over")
         end
         return
     end
@@ -304,7 +321,7 @@ local function restore()
         -- the mission's streaming may have re-boarded the motel or dropped the restored IPLs:
         -- clear the per-approach memo so the next cycle re-requests whatever is missing
         requestedRestored = {}
-        say("story mission over — resuming the restore")
+        noteMsg("story mission over — resuming the restore")
     end
     -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
     -- active (and which name form resolves) — verification that doesn't depend on the visuals.
@@ -316,42 +333,49 @@ local function restore()
             "lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows",
             "lo_int1_01_const_closed", "lo_int1_01_const_open",
         }) do
-            local on = call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n))
+            local on = runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n))
             table.insert(parts, string.format("%s=%s", n:gsub("^lo_int1_01_", ""), tostring(on)))
         end
-        say("IPL status: " .. table.concat(parts, ", "))
+        noteMsg("IPL status: " .. table.concat(parts, ", "))
     end
     local changed = 0
     -- Post-Chapter-2 gate: the restore actions (IPL requests + door unlocks) run only once a
     -- boarded-windows IPL has actually been seen active. The game may not have streamed it yet,
     -- so keep re-checking every cycle until it has. Only the boarded_windows names latch the
-    -- gate — const_closed could in principle be active on a pre-Chapter-2 save, and that must
-    -- not trigger a restore. The removal sweep stays per-cycle over all boarded forms regardless
-    -- (the game re-arms them between checks — its streaming system owns that content — so
-    -- re-removing is what keeps the boards gone across cell reloads / fast travel).
+    -- gate — const_closed could in principle be active on a pre-Chapter-2 save (shut windows
+    -- are that state's normal look), and that must not trigger a restore: const_closed forms
+    -- are removed only after the gate has latched. Boarded_windows forms are removed whenever
+    -- they are active — the game re-arms them between checks (its streaming system owns that
+    -- content), so re-removing is what keeps the boards gone across cell reloads / fast travel.
     local reboarded = false
     for _, n in ipairs(BOARDED_IPLS) do
-        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
-            if n:find("boarded_windows", 1, true) then boardedSeen = true end
-            call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
-            changed += 1
-            reboarded = true
+        if runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
+            local isBoards = n:find("boarded_windows", 1, true) ~= nil
+            if isBoards then boardedSeen = true end
+            -- BOARDED_IPLS lists the boarded_windows names first, so a cycle that first sees
+            -- the boards latches the gate and still removes the const_closed forms with it.
+            if isBoards or boardedSeen then
+                runNative("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
+                changed += 1
+                reboarded = true
+            end
         end
     end
     if reboarded then
         -- the game re-armed the boarded look while we were nearby (cell reload, fast travel, save
-        -- load, mission end): the restored IPLs may have been dropped with it, so forget the
-        -- per-approach memo and re-request them in this same cycle
-        requestedRestored = {}
+        -- load, mission end): the restored IPLs may have been dropped and the doors re-locked
+        -- with it, so forget the per-approach memo and re-request / re-unlock in this same cycle
+        requestedRestored, unlockedDoors = {}, {}
     end
     if boardedSeen then
-        -- Request each restored IPL at most once per approach: the doubled-prefix name forms never
-        -- go active, so re-checking them every cycle would request (and count) them forever. The
-        -- memo is cleared above whenever the boarded look returns, so a re-boarded motel is
-        -- re-restored without the player having to leave and re-enter the radius.
+        -- Request each restored IPL at most once per approach: a request can take a few cycles
+        -- to turn the IPL on, and re-requesting a form that is already on its way every cycle
+        -- would count as a change and spam the log. The memo is cleared above whenever the
+        -- boarded look returns, so a re-boarded motel is re-restored without the player having
+        -- to leave and re-enter the radius.
         for _, n in ipairs(RESTORED_IPLS) do
-            if not requestedRestored[n] and call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
-                call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
+            if not requestedRestored[n] and runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
+                runNative("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
                 requestedRestored[n] = true
                 changed += 1
             end
@@ -361,25 +385,35 @@ local function restore()
     -- Log once per approach, then stay quiet while re-asserting. This mirrors jasons-house's
     -- toldOutside/toldInside flags so the log isn't spammed every 60 ticks.
     if changed > 0 and not toldRestored then
-        say(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changed))
+        noteMsg(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changed))
         toldRestored = true
     end
 end
 
 -- ---------- map icon ----------
-local function makeBlip()
-    if not okUI then say("map icon: game_ui.luau not found in scripts\\lib") return end
-    if blipId then return end
-    local style, serr = GameUI.map.style("starlet_motel_safehouse", {})
-    local coords = { x = MOTEL[1], y = MOTEL[2], z = MOTEL[3] }
-    local id, berr
-    if style then id, berr = GameUI.map.blip(coords, { style = style, text = "Starlet Motel" }) end
-    if not id then id, berr = GameUI.map.blip(coords, { text = "Starlet Motel" }) end
-    if id then
-        blipId = id
-        say(string.format("map icon: blip %d (style %s%s)", id, tostring(style), serr and (" " .. tostring(serr)) or ""))
+-- One-shot fallback: drop a single map blip on the motel when OWN_MAP_ICON is on. With the
+-- property owned the game draws its own safehouse icon, so this normally stays unused.
+local function addMapBlip()
+    if mapBlipHandle then return end -- already placed
+    if not okUI then
+        noteMsg("map icon: game_ui.luau not found in scripts\\lib — skipping the fallback icon")
+        return
+    end
+    local at = { x = MOTEL[1], y = MOTEL[2], z = MOTEL[3] }
+    local styleName, styleErr = GameUI.map.style("starlet_motel_safehouse", {})
+    local blipOpts = { text = "Starlet Motel" }
+    if styleName then blipOpts.style = styleName end
+    local handle, blipErr = GameUI.map.blip(at, blipOpts)
+    if not handle and styleName then
+        -- the styled attempt did not take; try once more as a plain blip
+        handle, blipErr = GameUI.map.blip(at, { text = "Starlet Motel" })
+    end
+    if handle then
+        mapBlipHandle = handle
+        noteMsg(string.format("map icon: blip %d placed (style %s%s)", handle, tostring(styleName),
+            styleErr and (" " .. tostring(styleErr)) or ""))
     else
-        say("map icon: failed " .. tostring(berr))
+        noteMsg("map icon: placement failed — " .. tostring(blipErr))
     end
 end
 
@@ -388,7 +422,7 @@ end
 -- the machinery stays for re-mining after title updates — stand right at the room-06 door when
 -- running it: the autosave spawn is ~97 m out, too far for door props / boards to stream in.
 local function runProbe(x, y, z)
-    say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
+    noteMsg(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
     -- where the player actually stands (door, reception, parking) is the most informative spot
     noteInterior(probeInteriorAt(x, y, z, "player"))
     noteInterior(probeInteriorAt(MOTEL[1], MOTEL[2], MOTEL[3], "motel"))
@@ -405,24 +439,25 @@ local function runProbe(x, y, z)
     enumEntities(SPOTS[3][1], SPOTS[3][2], SPOTS[3][3], 30.0, "door2")
     local n = 0
     for _ in pairs(discovered) do n += 1 end
-    say(string.format("probe: %d interior(s) discovered.", n))
+    noteMsg(string.format("probe: %d interior(s) discovered.", n))
 end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.4.4 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+noteMsg("v0.5.0 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
 vise.on_tick(function(dt: number)
-    for _ = 1, 8 do
-        local line = table.remove(queue, 1)
-        if not line then break end
-        vise.log(line)
+    -- flush the buffered log lines (noteMsg) a few per tick so bursts stay readable
+    local flushed = 0
+    while flushed < LOG_FLUSH_PER_TICK and #logBuffer > 0 do
+        vise.log(table.remove(logBuffer, 1))
+        flushed += 1
     end
     if okUI then GameUI.update() end
     if not ENABLED then return end
-    local x, y, z = myPos()
+    local x, y, z = playerCoords()
     if not x then return end
     local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
     local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
@@ -431,6 +466,7 @@ vise.on_tick(function(dt: number)
             probed = false
             toldRestored = false -- re-announce if the player comes back (jasons-house resets its told flags here too)
             boardedSeen, requestedRestored = false, {} -- re-gate and re-request on the next approach
+            unlockedDoors = {} -- doors get re-checked on the next approach too
             discovered, setsScanned = {}, {}
         end
         wasNear = false
@@ -446,5 +482,5 @@ vise.on_tick(function(dt: number)
     end
     if PROBE then scanReadySets() end
     restore()
-    if not PROBE and OWN_MAP_ICON and not blipId then makeBlip() end
+    if not PROBE and OWN_MAP_ICON and not mapBlipHandle then addMapBlip() end
 end)

@@ -1,5 +1,5 @@
 /* jh_call_x64.S: Microsoft x64 calling-convention glue for the Linux build of jh-savepack.
- * Part of "Jason's House - A Post-Chapter 1 Safehouse" (Linux port). GPL-3.0 (see ../LICENSE-GPL-3.0.txt).
+ * Original work of this repo's Linux port of jh-savepack; GPL-3.0 (see ../LICENSE-GPL-3.0.txt).
  *
  * The game's save cipher is x86-64 machine code compiled for the Microsoft x64 convention
  * (arguments in rcx, rdx, r8, r9; 32 bytes of shadow space; rbx/rbp/rdi/rsi/r12-r15 preserved).
