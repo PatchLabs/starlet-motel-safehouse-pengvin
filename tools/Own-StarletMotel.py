@@ -357,12 +357,17 @@ def row_table_anchor(inventory_text):
 
 def find_list(text, key, start=0):
     """Indices just inside the '[' ... ']' of the array stored under "key":.
-    Raises KeyError when the column is absent."""
+    Raises KeyError when the column is absent or its '[' / ']' are missing,
+    so a malformed save is rejected instead of being mis-sliced."""
     anchor = text.find(f'"{key}":', start)
     if anchor == -1:
         raise KeyError(key)
     opening = text.find('[', anchor)
+    if opening == -1:
+        raise KeyError(key)
     closing = text.find(']', opening)
+    if closing == -1:
+        raise KeyError(key)
     return opening + 1, closing
 
 
@@ -535,27 +540,31 @@ def apply_motel_edit(input_jsav, output_jsav):
         new_guid = (high << 32) | low
         if new_guid in taken:
             abort('the allocated row id is unexpectedly present in the pools')
-        parent_pool = column_rows(inv, PARENTS_COL, anchor)
-        storage_text = str(storage_guid)
-        if storage_text in parent_pool:
-            parent_row = parent_pool.index(storage_text)
-        else:
-            inv = push_value(inv, PARENTS_COL, storage_text, anchor)
-            parent_row = len(parent_pool)
-        # One row: the motel property under property_storage. The motel has no
-        # parking/garage containers, so there is nothing else to add.
-        new_row = len(guids)
-        row_values = (
-            (GUID_COL, str(new_guid)),
-            (PARENT_COL, str(parent_row)),
-            (ITEM_COL, MOTEL_PROPERTY),
-            (SLOT_COL, SLOTID_PROPERTY),
-            (QTY_COL, '1'),
-            (FLAG_COL, 'false'),
-            (ITEMS_COL, str((new_row << 4) | 1)),
-        )
-        for column, value in row_values:
-            inv = push_value(inv, column, value, anchor)
+        try:
+            parent_pool = column_rows(inv, PARENTS_COL, anchor)
+            storage_text = str(storage_guid)
+            if storage_text in parent_pool:
+                parent_row = parent_pool.index(storage_text)
+            else:
+                inv = push_value(inv, PARENTS_COL, storage_text, anchor)
+                parent_row = len(parent_pool)
+            # One row: the motel property under property_storage. The motel has no
+            # parking/garage containers, so there is nothing else to add.
+            new_row = len(guids)
+            row_values = (
+                (GUID_COL, str(new_guid)),
+                (PARENT_COL, str(parent_row)),
+                (ITEM_COL, MOTEL_PROPERTY),
+                (SLOT_COL, SLOTID_PROPERTY),
+                (QTY_COL, '1'),
+                (FLAG_COL, 'false'),
+                (ITEMS_COL, str((new_row << 4) | 1)),
+            )
+            for column, value in row_values:
+                inv = push_value(inv, column, value, anchor)
+        except KeyError as missing:
+            abort(f'the inventory text has no {missing.args[0]!r} column, or its array '
+                  'is malformed - the save layout is not recognized')
         sections[inv_index] = inv
         changes.append('inventory row added for the motel property')
 
@@ -795,9 +804,11 @@ def main():
         staging = None
         say('')
         say(f"Finished. {s['name']} now owns the Starlet Motel. New version: {final}")
-        say(f"Start the game and load '{s['title']}'. To undo, delete the new folder "
-            f"{final.name} - version {s['ver'].name} is untouched -")
-        say(f'or restore the backup from {backup}.')
+        say(f"Start the game and load '{s['title']}'. To undo, restore the backup taken "
+            f"at {backup}.")
+        say("(Don't delete the version folders by hand: PengVIn prunes older save versions "
+            f"when it launches, so deleting the new folder {final.name} after a launch "
+            "can leave the save slot empty.)")
     finally:
         # Success, abort() or an exception: leave no debris behind - the work
         # folder (unless --keep-work) and the staging folder, if we died before
