@@ -39,6 +39,9 @@ Requires PengVIn with the `vise` mod installed and enabled.
 ./install.sh          # builds if needed, copies into ~/.local/share/PengVIn/mods/starlet-motel
 ```
 
+PengVIn's Mod Browser installs only `starlet-motel/` (the script) — the ownership tool is not part
+of a Browse install; run it from a clone of this repo.
+
 Run the ownership tool once (game closed), then load a **post-Chapter-2 save** and walk to the
 Starlet Motel (Port Gellhorn, building centre ≈ X -5350, Y 3478).
 
@@ -68,8 +71,11 @@ python3 tools/Own-StarletMotel.py --yes      # newest save that doesn't own the 
 **Safe and reversible:** the game must be closed; it backs up every save first
 (`~/Documents/StarletMotel-backups/`), decrypts with `jh-savepack` (using your own
 `game_scarlett_master.exe`), and writes the result as a NEW version next to the old one — delete
-that folder (or restore the backup) to undo. The save packer is adapted from the GPL-3.0 Jason's
-House tool (`tools/LICENSE-GPL-3.0.txt`; `tools/source/` holds the `jh-savepack` C source).
+that folder (or restore the backup) to undo. The tool is an independent implementation; the save
+packer is this repo's Linux C port of the GPL-3.0 packer base from Jason's House
+(`tools/LICENSE-GPL-3.0.txt`; `tools/source/` holds the `jh-savepack` C source). If `jh-savepack`
+is missing, the tool builds it from `tools/source/`, which needs a C compiler (`cc`, `gcc` or
+`clang`).
 
 ## Repo layout
 
@@ -91,13 +97,14 @@ install.sh / uninstall.sh
 ## Credits
 
 - **Jason's House** PengVIn mod by extralifemike
-  ([jasons-house-safehouse](https://github.com/extralifemike/jasons-house-safehouse)) and its
-  `Own-JasonsHouse` tool — the GPL-3.0 save format, restore pattern and ownership mechanism this
-  builds on. Its save packer (`tools/`, shipped here as `jh-savepack` + `tools/source/`) is a C
-  port of the packer from [GTA6SaveEditor, Xbox (VODKA) edition](https://github.com/quzopl/astraxo-gta6-save-editor),
+  ([jasons-house-safehouse](https://github.com/extralifemike/jasons-house-safehouse)) — the
+  safehouse-restore pattern this mod follows, and the source of the save packer shipped here as
+  `jh-savepack` + `tools/source/`: a C port of the packer from
+  [GTA6SaveEditor, Xbox (VODKA) edition](https://github.com/quzopl/astraxo-gta6-save-editor),
   based on [Astra XO](https://github.com/jazzbuzz/astraxo-gta6-save-editor) by JazzBuzz and
   [Save Garage](https://github.com/NotHGM/save-garage) by NotHGM — GPL-3.0 like the original
-  (`tools/LICENSE-GPL-3.0.txt`).
+  (`tools/LICENSE-GPL-3.0.txt`); the Linux port of it is this repo's own work. This repo's
+  `tools/Own-StarletMotel.py` is an independent implementation and uses no code from that project.
 - **VISE** by letilav0 ([github.com/letilav0/VISE](https://github.com/letilav0/VISE), MIT) — the
   Luau runtime this runs through; its clean-room compatibility headers are vendored under
   `vise-bridge/sdk` (notice: `LICENSE-VISE-MIT.txt`).

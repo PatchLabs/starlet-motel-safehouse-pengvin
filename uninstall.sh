@@ -1,8 +1,8 @@
 #!/bin/sh
 # Remove the Starlet Motel safehouse mod from PengVIn's mods folder.
 #
-# NOTE: in game, press Ctrl+Shift+F12 first (motel boards back up, map icon goes), SAVE, quit,
-# then run this — same removal order as the original mod.
+# The mod has no hotkeys. For a clean removal: disable the mod in PengVIn's mod list (or set
+# ENABLED = false in its script), SAVE in game, quit, then run this.
 set -e
 MODS="$HOME/.local/share/PengVIn/mods"
 DEST="$MODS/starlet-motel"
