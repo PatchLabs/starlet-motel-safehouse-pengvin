@@ -1,7 +1,7 @@
 name = "Starlet Motel Safehouse"
 version = "0.7.0"
 author = "PatchLabs"
-description = "Restores the Starlet Motel after Chapter 2: the VISE script clears the boarded-up look and unlocks the doors, and the repo's tools/Own-StarletMotel.py hands the property back to your story save so the game's own safehouse system provides the map icon, bed, wardrobe and exterior lighting for Jason and Lucia. The tool edits the save file — back it up first."
+description = "Restores the Starlet Motel as a working safehouse: the VISE script clears the boarded-up look and unlocks the doors, and the repo's tools/Own-StarletMotel.py hands the property back to your story save so the title's own safehouse system provides the map icon, bed, wardrobe and exterior lighting for Jason and Lucia. The tool edits the save file — back it up first."
 library = "libstarlet_motel.so"
 requires = ["vise"]
 enabled = false
