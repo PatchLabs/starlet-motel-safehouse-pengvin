@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.4.3 (restore build)
+-- Starlet Motel safehouse — v0.4.4 (restore build)
 --
 -- An independent PengVIn/VISE implementation:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -7,10 +7,11 @@
 -- safehouse system once tools/Own-StarletMotel.py has handed the property back to your save —
 -- the script does not add them itself.
 --
--- v0.4.3 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- v0.4.4 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
 -- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
 -- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones
--- (once per approach) and unlocks the doors; it holds off while a story mission is running and only
+-- (once per approach; re-requested whenever the game re-boards the motel, e.g. after a cell reload
+-- or a story mission) and unlocks the doors; it holds off while a story mission is running and only
 -- acts on saves where the boarded-up state is actually present. The VISE log prints a one-time IPL
 -- status readout for verification.
 --
@@ -40,27 +41,27 @@ local NEAR, CHECK_EVERY = 350.0, 60
 -- list) for the motel area lo_int1_01 (confirmed: it also holds motelroad_01..04 and
 -- cover_prefab_dmg_motel_bathroom_06). The boarded-up look is the lo_int1_01_boarded_windows IPL;
 -- the restored look is lo_int1_01_intact_windows. const_closed/const_open are the shut/open states.
--- Both single- and doubled-area prefixes are listed (the game's .#map entry doubles the area, as in
--- jasons-house's ky_35_ky_35_*); restore() only acts on the form the game recognises via its
--- IS_IPL_ACTIVE guard, so the redundant forms are inert. _lod/_slod are the level-of-detail halves.
+-- The boarded table lists both single- and doubled-area prefixes (the game's .#map entry doubles
+-- the area, as in jasons-house's ky_35_ky_35_*); the game's own IPL status readout (VISE log,
+-- three sessions) shows the doubled forms never go active, so they only ever act as extra
+-- removal candidates in the per-cycle sweep. _lod/_slod are the level-of-detail halves.
 local BOARDED_IPLS = { -- boarded-up state (boards/tape/shut): removed when restoring
     "lo_int1_01_boarded_windows", "lo_int1_01_boarded_windows_lod", "lo_int1_01_boarded_windows_slod",
     "lo_int1_01_lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows_lod", "lo_int1_01_lo_int1_01_boarded_windows_slod",
     "lo_int1_01_const_closed", "lo_int1_01_const_closed_lod", "lo_int1_01_const_closed_slod",
     "lo_int1_01_lo_int1_01_const_closed", "lo_int1_01_lo_int1_01_const_closed_lod", "lo_int1_01_lo_int1_01_const_closed_slod",
 }
-local RESTORED_IPLS = { -- restored motel state (intact windows / open): requested when restoring
+local RESTORED_IPLS = { -- restored motel state (intact windows / open): requested when restoring.
+    -- Single-prefix forms only: the doubled-prefix forms never go active (same VISE log evidence),
+    -- so requesting them only inflated the change count without ever restoring anything.
     "lo_int1_01_intact_windows", "lo_int1_01_intact_windows_lod", "lo_int1_01_intact_windows_slod",
-    "lo_int1_01_lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows_lod", "lo_int1_01_lo_int1_01_intact_windows_slod",
     "lo_int1_01_const_open", "lo_int1_01_const_open_lod", "lo_int1_01_const_open_slod",
-    "lo_int1_01_lo_int1_01_const_open", "lo_int1_01_lo_int1_01_const_open_lod", "lo_int1_01_lo_int1_01_const_open_slod",
 }
 local SET_WANT = {} -- [entitySet] = wanted active state, for the motel interior
 local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
 
--- IPL-name candidates to test (the original mod verifies with a "map-group readback"; these
--- names are guesses from the game's naming style — "lo_" = Lowlands region, per the Starlet
--- Motel cat ped's resource path).
+-- IPL-name candidates to test (probe mode only; guesses from the game's naming style — "lo_" =
+-- Lowlands region, per the Starlet Motel cat ped's resource path).
 local IPL_CANDIDATES = {
     "cStarletMotel", "starlet_motel", "StarletMotel", "starlet",
     "lo_starlet_motel", "lo_int1_01", "lo_int1_01_starlet_motel",
@@ -198,8 +199,8 @@ local function probeIpls()
 end
 
 local function probeGroups()
-    -- the original mod verifies its work with a "map-group readback" (group-name candidate:
-    -- cStarletMotel). Try reading member hashes of a few candidate group names.
+    -- Probe mode: try reading member hashes of a few candidate group names (cStarletMotel etc.)
+    -- to see whether the motel is organised as a named group.
     for _, name in ipairs({ "cStarletMotel", "starlet_motel", "StarletMotel" }) do
         local buf = buffer.create(4 * 64)
         local ok, count = pcall(vise.native.call, "MISC::_GET_GROUP_MEMBER_HASHES", "u64,buf->i32", vise.mm3_64(name), buf)
@@ -275,8 +276,10 @@ end
 
 local iplStatusLogged = false
 local toldRestored = false -- log "restored" once per approach (jasons-house told-flag pattern); reset when you leave
-local boardedSeen = false -- post-Chapter-2 gate: a boarded IPL has been seen active; act only once/after it has
-local requestedRestored = {} -- [name] = true — restored IPL already requested this approach (no re-request spam)
+local boardedSeen = false -- post-Chapter-2 gate: the boarded-windows IPL has been seen active; act only once/after it has
+local requestedRestored = {} -- [name] = true — restored IPL already requested this approach (no re-request spam);
+                             -- cleared whenever the boarded look returns or a mission ends, so a re-boarded
+                             -- motel gets its intact windows back without leaving the area
 local missionHeld = false
 
 -- Hold while a story mission is running (vicehustling's drug_map pattern): the story table may be
@@ -298,6 +301,9 @@ local function restore()
     end
     if missionHeld then
         missionHeld = false
+        -- the mission's streaming may have re-boarded the motel or dropped the restored IPLs:
+        -- clear the per-approach memo so the next cycle re-requests whatever is missing
+        requestedRestored = {}
         say("story mission over — resuming the restore")
     end
     -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
@@ -316,21 +322,33 @@ local function restore()
         say("IPL status: " .. table.concat(parts, ", "))
     end
     local changed = 0
-    -- Post-Chapter-2 gate: act only once a boarded IPL has actually been seen active. The game may
-    -- not have streamed it yet, so keep re-checking every cycle until it has; pre-Chapter-2 saves
-    -- never board the motel up, latch nothing, and are left alone. Boarded removal itself stays
-    -- per-cycle: the game re-arms the boarded IPL between checks (its streaming system owns that
-    -- content), so re-removing it is what keeps the boards gone across cell reloads / fast travel.
+    -- Post-Chapter-2 gate: the restore actions (IPL requests + door unlocks) run only once a
+    -- boarded-windows IPL has actually been seen active. The game may not have streamed it yet,
+    -- so keep re-checking every cycle until it has. Only the boarded_windows names latch the
+    -- gate — const_closed could in principle be active on a pre-Chapter-2 save, and that must
+    -- not trigger a restore. The removal sweep stays per-cycle over all boarded forms regardless
+    -- (the game re-arms them between checks — its streaming system owns that content — so
+    -- re-removing is what keeps the boards gone across cell reloads / fast travel).
+    local reboarded = false
     for _, n in ipairs(BOARDED_IPLS) do
         if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
-            boardedSeen = true
+            if n:find("boarded_windows", 1, true) then boardedSeen = true end
             call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
             changed += 1
+            reboarded = true
         end
+    end
+    if reboarded then
+        -- the game re-armed the boarded look while we were nearby (cell reload, fast travel, save
+        -- load, mission end): the restored IPLs may have been dropped with it, so forget the
+        -- per-approach memo and re-request them in this same cycle
+        requestedRestored = {}
     end
     if boardedSeen then
         -- Request each restored IPL at most once per approach: the doubled-prefix name forms never
-        -- go active, so re-checking them every cycle would request (and count) them forever.
+        -- go active, so re-checking them every cycle would request (and count) them forever. The
+        -- memo is cleared above whenever the boarded look returns, so a re-boarded motel is
+        -- re-restored without the player having to leave and re-enter the radius.
         for _, n in ipairs(RESTORED_IPLS) do
             if not requestedRestored[n] and call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
                 call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
@@ -392,7 +410,7 @@ end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.4.3 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.4.4 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
