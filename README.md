@@ -98,7 +98,7 @@ install.sh / uninstall.sh
 
 ## Credits
 
-- **Jason's House** PengVIn mod by extralifemike
+- **Jason's House** safehouse mod by extralifemike
   ([jasons-house-safehouse](https://github.com/extralifemike/jasons-house-safehouse)) — the
   safehouse-restore pattern this mod follows, and the source of the save packer shipped here as
   `jh-savepack` + `tools/source/`: a C port of the packer from
