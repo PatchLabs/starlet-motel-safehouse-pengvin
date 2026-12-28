@@ -7,9 +7,7 @@ MODS="$HOME/.local/share/PengVIn/mods"
 DEST="$MODS/starlet-motel"
 SO="target/quick/libstarlet_motel.so"
 
-if [ ! -f "$SO" ] && [ -f starlet-motel/libstarlet_motel.so ]; then
-    SO="starlet-motel/libstarlet_motel.so"   # prebuilt copy shipped in the repo
-elif [ ! -f "$SO" ]; then
+if [ ! -f "$SO" ]; then
     echo "==> building $SO (cargo build --profile quick)"
     cargo build --profile quick
 fi

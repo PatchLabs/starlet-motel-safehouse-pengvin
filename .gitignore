@@ -1,3 +1,7 @@
 /target
 __pycache__/
 *.pyc
+
+# build outputs — not shipped in the repo (install.sh builds them)
+/starlet-motel/libstarlet_motel.so
+/tools/jh-savepack

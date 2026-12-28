@@ -8,6 +8,8 @@
 #      property_storage (the motel has no parking/garage containers, unlike Jason's house).
 #   2. Sets the motel's estate entry (0x25dab739) flag 0x67d26872 from 0 to 1 (the lost-safehouse
 #      state -> owned). The estate column (0x8c060170 = 1) is left as-is.
+# It only edits post-Chapter-2 saves (motel boarded up, room 06 lost): on any other save it stops
+# with a clear message and writes nothing.
 # The save is decrypted and encrypted again by jh-savepack (the Linux build of the C port from
 # GTA6SaveEditor's xbox_crypt.py, GPL-3.0, built from source/ next to this tool if needed), which uses
 # your own game_scarlett_master.exe. It is written as a NEW version of the slot (v<N+1>) next to the old
@@ -37,6 +39,8 @@ INV_HASH = 3556088414  # inventory section
 MOTEL, SP, STORAGE = '737942653', '3919519363', '3134384386'  # 0x2bfc1c7d, slotid_property, property_storage
 K_GUID = '$0xb4bfeab1'; K_PARENT = '$0xc5730137'; K_ITEM = '$0xbe8e255c'; K_SLOT = '$0x12ae4287'
 K_QTY = '$0xe3fead7a'; K_FLAG = '$0x63b44f39'; K_ITEMS = '$0xabb1e011'; K_PARENTS = '$0xd558e4da'
+ESTATE_KEY = '"$key":"0x25dab739"'                     # the motel's estate entry, in any state
+ESTATE_LOST = '{"$key":"0x25dab739","$0x67d26872":0,'  # lost-safehouse state (flag 0), any estate column
 ESTATE_OLD = '{"$key":"0x25dab739","$0x67d26872":0,"$0x8c060170":1}'
 ESTATE_NEW = '{"$key":"0x25dab739","$0x67d26872":1,"$0x8c060170":1}'
 GAME_EXE = 'game_scarlett_master.exe'
@@ -195,7 +199,7 @@ def motel_mark(packer, game, s):
             off, size = u32(b, o2 + 12), u32(b, o2 + 16)
             txt = b[off:off + size].decode('latin-1')
             if u32(b, o2) == INV_HASH: inv = txt
-            if '{"$key":"0x25dab739","$0x67d26872":0,' in txt: flag_off = True
+            if ESTATE_LOST in txt: flag_off = True
         if inv is None: return '?'
         p0 = inv.find('"$0x789bdd41":')
         if p0 < 0: return '?'
@@ -263,11 +267,21 @@ def edit_jsav(in_j, out_j):
         if items[i] == MOTEL and slots_col[i] == SP: owned = True
         if items[i] == STORAGE: sg = int(guids[i]); n_store += 1
 
+    # Post-Chapter-2 gate: only edit a save actually in the lost-safehouse state. The estate entry
+    # must exist (a save from before Chapter 2 has no boarded-up motel to hand back), and its
+    # ownership flag must still be 0. Anything else stops here, before any change is made.
     estate_idx = -1
     for i in range(n):
-        if ESTATE_OLD in secs[i]: estate_idx = i
-    if owned and estate_idx < 0:
-        say(''); say('The Starlet Motel is already an owned property in this save. Nothing to do.')
+        if ESTATE_KEY in secs[i]: estate_idx = i; break
+    if estate_idx < 0:
+        fail('this save has no Starlet Motel estate entry (0x25dab739) - it is not a post-Chapter 2 '
+             'save (the motel is not boarded up / lost in it). Pick a save from after Chapter 2.')
+    if ESTATE_LOST not in secs[estate_idx]:
+        if owned:
+            say(''); say('The Starlet Motel is already an owned property in this save. Nothing to do.')
+        else:
+            say(''); say('The Starlet Motel estate entry in this save is not in the lost state '
+                         '(its ownership flag is not 0). Nothing to do; no save was changed.')
         return None  # caller cleans up the work folder and exits 0
 
     changes = []
@@ -305,9 +319,12 @@ def edit_jsav(in_j, out_j):
             t = append(t, K_ITEMS, str((row << 4) | 1), m0); row += 1
         secs[iv] = t
         changes.append('motel added as an owned property (1 row)')
-    if estate_idx >= 0:
+    if ESTATE_OLD in secs[estate_idx]:
         secs[estate_idx] = secs[estate_idx].replace(ESTATE_OLD, ESTATE_NEW)
         changes.append('estate flag set')
+    else:
+        fail('the motel estate entry is in the lost state but has an unexpected estate column '
+             '(0x8c060170 is not 1); not touching it.')
 
     # rebuild the JSAV
     body = head
@@ -429,51 +446,58 @@ def main():
     # work folder, backup
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     work = Path(tempfile.mkdtemp(prefix=f'StarletMotel-{stamp}-'))
-    docs = Path.home() / 'Documents'
-    if not docs.is_dir(): docs = Path.home()
-    backup = docs / 'StarletMotel-backups' / f'saves-{stamp}'
-    say(f'Backing up all saves to {backup} ...')
-    shutil.copytree(saves_root, backup)
-    if not (backup / s['dir'].parent.parent.name).is_dir(): fail('the backup did not complete')
+    staged = None  # save-folder staging dir; the finally below removes it if we die mid-way
+    try:
+        docs = Path.home() / 'Documents'
+        if not docs.is_dir(): docs = Path.home()
+        backup = docs / 'StarletMotel-backups' / f'saves-{stamp}'
+        say(f'Backing up all saves to {backup} ...')
+        shutil.copytree(saves_root, backup)
+        if not (backup / s['dir'].parent.parent.name).is_dir(): fail('the backup did not complete')
 
-    old0 = s['ver'] / s['data']; old1 = s['ver'] / s['head']
-    in_j, out_j = work / 'in.jsav', work / 'out.jsav'
-    say('Decrypting the save...')
-    helper(packer, ['unpack', str(game_p), str(old0), str(in_j)])
+        old0 = s['ver'] / s['data']; old1 = s['ver'] / s['head']
+        in_j, out_j = work / 'in.jsav', work / 'out.jsav'
+        say('Decrypting the save...')
+        helper(packer, ['unpack', str(game_p), str(old0), str(in_j)])
 
-    say('Editing...')
-    changes = edit_jsav(in_j, out_j)
-    if changes is None:
-        shutil.rmtree(work, ignore_errors=True)
-        sys.exit(0)
-    say('Edited: ' + changes)
+        say('Editing...')
+        changes = edit_jsav(in_j, out_j)
+        if changes is None:
+            sys.exit(0)  # nothing to do; the finally below removes the work folder
+        say('Edited: ' + changes)
 
-    # encrypt, read back, write as a new version
-    new0, new1, back = work / 'new0', work / 'new1', work / 'back.jsav'
-    say('Encrypting with the save packer...')
-    helper(packer, ['pack', str(game_p), str(out_j), str(old0), str(old1), str(new0), str(new1)])
-    helper(packer, ['unpack', str(game_p), str(new0), str(back)])
-    if sha256(out_j) != sha256(back): fail('the encrypted save did not read back the same')
-    say('Read back: identical.')
+        # encrypt, read back, write as a new version
+        new0, new1, back = work / 'new0', work / 'new1', work / 'back.jsav'
+        say('Encrypting with the save packer...')
+        helper(packer, ['pack', str(game_p), str(out_j), str(old0), str(old1), str(new0), str(new1)])
+        helper(packer, ['unpack', str(game_p), str(new0), str(back)])
+        if sha256(out_j) != sha256(back): fail('the encrypted save did not read back the same')
+        say('Read back: identical.')
 
-    nn = max([int(m.group(1)) for d in s['dir'].iterdir() if d.is_dir()
-              for m in [re.fullmatch(r'v([1-9][0-9]*)(\.new)?', d.name)] if m] or [0]) + 1
-    staged, final = s['dir'] / f'v{nn}.new', s['dir'] / f'v{nn}'
-    staged.mkdir()
-    for f in s['ver'].iterdir():
-        if not f.is_file(): continue
-        dst = staged / f.name
-        if f.name == s['data']: shutil.copy2(new0, dst)
-        elif f.name == s['head']: shutil.copy2(new1, dst)
-        else: shutil.copy2(f, dst)
-    if sha256(staged / s['data']) != sha256(new0):
-        shutil.rmtree(staged, ignore_errors=True); fail('the copy into the save folder did not check out')
-    staged.rename(final)
-    if not a.keep_work: shutil.rmtree(work, ignore_errors=True)
-    say('')
-    say(f"DONE. {s['name']} now owns the Starlet Motel: {final}")
-    say(f"Load '{s['title']}' in game. To undo, delete the folder v{nn} (the old version {s['ver'].name} is still there),")
-    say(f'or put back the backup in {backup}.')
+        nn = max([int(m.group(1)) for d in s['dir'].iterdir() if d.is_dir()
+                  for m in [re.fullmatch(r'v([1-9][0-9]*)(\.new)?', d.name)] if m] or [0]) + 1
+        staged, final = s['dir'] / f'v{nn}.new', s['dir'] / f'v{nn}'
+        staged.mkdir()
+        for f in s['ver'].iterdir():
+            if not f.is_file(): continue
+            dst = staged / f.name
+            if f.name == s['data']: shutil.copy2(new0, dst)
+            elif f.name == s['head']: shutil.copy2(new1, dst)
+            else: shutil.copy2(f, dst)
+        if sha256(staged / s['data']) != sha256(new0):
+            shutil.rmtree(staged, ignore_errors=True); fail('the copy into the save folder did not check out')
+        staged.rename(final)
+        say('')
+        say(f"DONE. {s['name']} now owns the Starlet Motel: {final}")
+        say(f"Load '{s['title']}' in game. To undo, delete the folder v{nn} (the old version {s['ver'].name} is still there),")
+        say(f'or put back the backup in {backup}.')
+    finally:
+        # success, fail() or an exception: leave no debris behind - the work folder (unless
+        # --keep-work) and the staged v<N>.new folder, if we died before the rename.
+        if not a.keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+        if staged is not None and staged.is_dir():
+            shutil.rmtree(staged, ignore_errors=True)
 
 if __name__ == '__main__':
     main()
