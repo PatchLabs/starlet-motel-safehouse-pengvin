@@ -1,20 +1,23 @@
--- Starlet Motel safehouse — v0.4.2 (restore build)
+-- Starlet Motel safehouse — v0.4.3 (restore build)
 --
 -- An independent PengVIn/VISE implementation:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
--- safehouse. This script aims to restore the motel (boards and tape off, pool, reception,
--- outside lights 18:00-06:00, sign always lit) and give room 06 back to Jason and Lucia
--- (map icon, bed, wardrobe), with Ctrl+Shift+F12 / Ctrl+Shift+F7 to turn it off.
+-- safehouse. This script restores the motel's look (boards and tape off, windows intact) and
+-- unlocks its doors. The map icon, bed, wardrobe and exterior lighting come from the game's own
+-- safehouse system once tools/Own-StarletMotel.py has handed the property back to your save —
+-- the script does not add them itself.
 --
--- v0.4.2 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
+-- v0.4.3 is the RESTORE build: the boarded-up look is the lo_int1_01_boarded_windows IPL and the
 -- restored look is lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area
--- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones,
--- unlocks the doors and adds the map icon / bed / wardrobe. The VISE log prints a one-time IPL
--- status readout for verification. Ctrl+Shift+F7 / F12 toggles off and re-boards the site.
+-- lo_int1_01 = the motel). Near the motel it removes the boarded IPLs, requests the restored ones
+-- (once per approach) and unlocks the doors; it holds off while a story mission is running and only
+-- acts on saves where the boarded-up state is actually present. The VISE log prints a one-time IPL
+-- status readout for verification.
 --
--- Needs game_ui.luau (from VISE's scripts\lib) for the map icon / bed / wardrobe features.
+-- Needs game_ui.luau (from VISE's scripts\lib) for the optional map-icon fallback (off by default:
+-- the game's native safehouse icon is used).
 local ENABLED = true
-local PROBE = false -- discovery done (v0.4.2 has the real IPL names); false = restore + safehouse mode
+local PROBE = false -- discovery done (the real IPL names were mined in v0.4.2); false = restore mode
 -- The game shows its own native safehouse blip now that the motel is owned (the ownership save-edit
 -- re-enables the game's safehouse — the same native icon Jason's House relies on, and why its
 -- OWN_MAP_ICON is false too). Our own icon would duplicate it, so it's off by default; the
@@ -54,8 +57,6 @@ local RESTORED_IPLS = { -- restored motel state (intact windows / open): request
 }
 local SET_WANT = {} -- [entitySet] = wanted active state, for the motel interior
 local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
-local BED_SPOT = nil -- { x, y, z } of room 06's bed (probe: walk it)
-local WARDROBE_SPOT = nil -- { x, y, z } of room 06's wardrobe (probe: walk it)
 
 -- IPL-name candidates to test (the original mod verifies with a "map-group readback"; these
 -- names are guesses from the game's naming style — "lo_" = Lowlands region, per the Starlet
@@ -98,44 +99,7 @@ local function readu64(buf, off)
     return lo + hi * 4294967296
 end
 
--- forward declarations (checkKeys/rollback reference each other)
-local blipId, rollback, dropPrompts
-
--- ---------- toggle keys ----------
--- Ctrl+Shift+F7 toggles the mod; Ctrl+Shift+F12 turns it off for the session (the original
--- turns it off until the next save load; VISE has no load event yet, so it stays off until
--- the game restarts — same removal flow: turn off, save, quit, remove).
-local VK_F7, VK_F8, VK_F12, VK_LCTRL, VK_RCTRL, VK_LSHIFT, VK_RSHIFT = 0x76, 0x77, 0x7B, 0xA2, 0xA3, 0xA0, 0xA1
-local function keyDown(vk)
-    local ok, v = pcall(vise.input.is_key_down, vk)
-    return ok and v == true
-end
-local function ctrlShift() return (keyDown(VK_LCTRL) or keyDown(VK_RCTRL)) and (keyDown(VK_LSHIFT) or keyDown(VK_RSHIFT)) end
--- F8 (no modifier) queues a manual re-probe at the player's CURRENT position, so you can stand
--- right at the room-06 door and re-run discovery up close (the auto-probe fires at the too-far
--- autosave spawn). Consumed by the main tick.
-local pendingProbe = false
-local prevF7, prevF8, prevF12 = false, false, false
-local function checkKeys()
-    local f7 = ctrlShift() and keyDown(VK_F7)
-    local f8 = keyDown(VK_F8)
-    local f12 = ctrlShift() and keyDown(VK_F12)
-    if f7 and not prevF7 then
-        ENABLED = not ENABLED
-        say(ENABLED and "toggled ON (Ctrl+Shift+F7)" or "toggled OFF (Ctrl+Shift+F7)")
-        if not ENABLED and rollback then rollback() end
-    end
-    if f8 and not prevF8 then
-        pendingProbe = true
-        say("F8: manual re-probe queued — runs at your current spot next tick. Stand at the room 06 door.")
-    end
-    if f12 and not prevF12 then
-        ENABLED = false
-        say("turned OFF for this session (Ctrl+Shift+F12). Save now, then the mod can be removed.")
-        if rollback then rollback() end
-    end
-    prevF7, prevF8, prevF12 = f7, f8, f12
-end
+local blipId -- map-icon fallback id (only used when OWN_MAP_ICON is true)
 
 -- ---------- discovery state ----------
 local discovered = {}    -- [interiorId] = true — interiors found at the motel spots
@@ -293,7 +257,6 @@ local function enumEntities(x, y, z, radius, tag)
 end
 
 -- ---------- restore ----------
-local restoreDataLogged = false
 local function unlockDoors()
     for _, name in ipairs(DOOR_NAMES) do
         if not unlockedDoors[name] then
@@ -312,7 +275,31 @@ end
 
 local iplStatusLogged = false
 local toldRestored = false -- log "restored" once per approach (jasons-house told-flag pattern); reset when you leave
+local boardedSeen = false -- post-Chapter-2 gate: a boarded IPL has been seen active; act only once/after it has
+local requestedRestored = {} -- [name] = true — restored IPL already requested this approach (no re-request spam)
+local missionHeld = false
+
+-- Hold while a story mission is running (vicehustling's drug_map pattern): the story table may be
+-- absent or the call may error — only an explicit true blocks.
+local function missionActive()
+    local s = (vise :: any).story
+    if type(s) ~= "table" or type(s.is_mission_active) ~= "function" then return false end
+    local ok, on = pcall(s.is_mission_active)
+    return ok and on == true
+end
+
 local function restore()
+    if missionActive() then
+        if not missionHeld then
+            missionHeld = true
+            say("a story mission is running — holding the restore until it is over")
+        end
+        return
+    end
+    if missionHeld then
+        missionHeld = false
+        say("story mission over — resuming the restore")
+    end
     -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
     -- active (and which name form resolves) — verification that doesn't depend on the visuals.
     if not iplStatusLogged then
@@ -329,51 +316,36 @@ local function restore()
         say("IPL status: " .. table.concat(parts, ", "))
     end
     local changed = 0
+    -- Post-Chapter-2 gate: act only once a boarded IPL has actually been seen active. The game may
+    -- not have streamed it yet, so keep re-checking every cycle until it has; pre-Chapter-2 saves
+    -- never board the motel up, latch nothing, and are left alone. Boarded removal itself stays
+    -- per-cycle: the game re-arms the boarded IPL between checks (its streaming system owns that
+    -- content), so re-removing it is what keeps the boards gone across cell reloads / fast travel.
     for _, n in ipairs(BOARDED_IPLS) do
         if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
+            boardedSeen = true
             call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
             changed += 1
         end
     end
-    for _, n in ipairs(RESTORED_IPLS) do
-        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
-            call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
-            changed += 1
+    if boardedSeen then
+        -- Request each restored IPL at most once per approach: the doubled-prefix name forms never
+        -- go active, so re-checking them every cycle would request (and count) them forever.
+        for _, n in ipairs(RESTORED_IPLS) do
+            if not requestedRestored[n] and call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
+                call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
+                requestedRestored[n] = true
+                changed += 1
+            end
         end
+        unlockDoors()
     end
-    unlockDoors()
-    -- Log once per approach, then stay quiet while re-asserting. The game re-arms the boarded IPL
-    -- between checks (its streaming system owns that content); re-removing it each cycle is the
-    -- intended behaviour and keeps the boards gone across cell reloads / fast travel / relog. This
-    -- mirrors jasons-house's toldOutside/toldInside flags so the log isn't spammed every 60 ticks.
+    -- Log once per approach, then stay quiet while re-asserting. This mirrors jasons-house's
+    -- toldOutside/toldInside flags so the log isn't spammed every 60 ticks.
     if changed > 0 and not toldRestored then
         say(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changed))
         toldRestored = true
     end
-end
-
-rollback = function()
-    -- re-board the site: remove the restored IPLs we requested and re-request the boarded-up ones,
-    -- so toggling the mod off (Ctrl+Shift+F7/F12) returns the motel to its lost-safehouse look.
-    local changed = 0
-    for _, n in ipairs(RESTORED_IPLS) do
-        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
-            call("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
-            changed += 1
-        end
-    end
-    for _, n in ipairs(BOARDED_IPLS) do
-        if call("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
-            call("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
-            changed += 1
-        end
-    end
-    if okUI and blipId then
-        GameUI.remove_blip(blipId)
-        blipId = nil
-    end
-    if dropPrompts then dropPrompts() end
-    say(string.format("rollback: re-boarded the motel (%d change(s)); map icon + prompts removed", changed))
 end
 
 -- ---------- map icon ----------
@@ -393,139 +365,10 @@ local function makeBlip()
     end
 end
 
--- ---------- bed, wardrobe, sleep ----------
-local bedPrompt, wardPrompt = nil, nil
-dropPrompts = function()
-    if bedPrompt then pcall(function() bedPrompt:remove() end) end
-    if wardPrompt then pcall(function() wardPrompt:remove() end) end
-    bedPrompt, wardPrompt = nil, nil
-end
-
-local function sleep()
-    local h = call("CLOCK::GET_CLOCK_HOURS", "->i32")
-    local m = call("CLOCK::GET_CLOCK_MINUTES", "->i32")
-    if not h then say("sleep: could not read the clock") return end
-    local nh = (h + 8) % 24
-    local _, err = call("CLOCK::ADVANCE_CLOCK_TIME_TO", "i32,i32,i32->", nh, m or 0, 0)
-    say(string.format("sleep: %02d:%02d -> %02d:%02d %s", h, m or 0, nh, m or 0, err and tostring(err) or "ok"))
-    if okUI then GameUI.hint("STARLET MOTEL", "You slept 8 hours in room 06.", 4) end
-end
-
--- Wardrobe: 3 outfits kept in the player's story saves (same pattern as the Jason's House mod).
-local SAVE_NAME = "Starlet Motel Wardrobe"
-local NONE = "0x0000000000000000"
-local seenGen, outfits = -1, {}
-local function encode()
-    local lines = {}
-    for i = 1, 3 do
-        local o = outfits[i]
-        if o then table.insert(lines, i .. "|" .. o.model .. "|" .. table.concat(o.items, ",")) end
-    end
-    return table.concat(lines, "\n")
-end
-local function decode(s)
-    local t = {}
-    for line in string.gmatch(s or "", "[^\n]+") do
-        local i, model, list = string.match(line, "^(%d)|([^|]+)|(.*)$")
-        if i then
-            local items = {}
-            for it in string.gmatch(list, "[^,]+") do table.insert(items, it) end
-            t[tonumber(i)] = { model = model, items = items }
-        end
-    end
-    return t
-end
-local function readSave()
-    local ok, gen, payload = pcall(vise.gameui.save_get, SAVE_NAME)
-    if not ok or type(gen) ~= "number" then return end
-    if gen ~= seenGen then
-        seenGen = gen
-        outfits = decode(payload)
-    end
-end
-local loading = nil
-local function saveOutfit(slot)
-    local ped = me()
-    local model = ped and call("ENTITY::GET_ENTITY_MODEL", "h->u64", ped)
-    local coll = call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
-    if not (ped and model and coll) then say("wardrobe: could not copy the outfit") return end
-    local items = {}
-    if call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", ped, coll) then
-        for i = 0, 200 do
-            local it = call("VISE::_GET_OUTFIT_COLLECTION_ITEM", "i32,i32->u64", coll, i)
-            if not it or it == NONE then break end
-            table.insert(items, it)
-        end
-    end
-    call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
-    if #items == 0 then say("wardrobe: the outfit copy was empty") return end
-    outfits[slot] = { model = model, items = items }
-    local ok, setOk, why = pcall(vise.gameui.save_set, SAVE_NAME, seenGen, encode())
-    say(string.format("wardrobe: outfit %d saved (%d items), save_set %s %s", slot, #items, tostring(ok and setOk), tostring(why)))
-    if okUI then GameUI.hint("WARDROBE", "Outfit " .. slot .. " kept. Save the game to keep it for good.", 4) end
-end
-local function wearOutfit(slot)
-    local o = outfits[slot]
-    local ped = me()
-    if not (o and ped) then return end
-    local model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", ped)
-    if model ~= o.model then
-        if okUI then GameUI.hint("WARDROBE", "That outfit belongs to the other character.", 4) end
-        return
-    end
-    local coll = call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
-    if not coll then return end
-    for _, it in ipairs(o.items) do
-        call("MISC::_INSERT_OUTFIT_COLLECTION_ITEM", "i32,u64->b", coll, it)
-    end
-    local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", coll)
-    if ok and taken then loading = { coll = coll, waited = 0, slot = slot }
-    else call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll) end
-end
-local function pollLoad(dt)
-    local l = loading
-    if not l then return end
-    l.waited += dt
-    local ok, done = pcall(function()
-        l.req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
-        if not vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", l.req) then return false end
-        vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", me(), l.req, false)
-        return true
-    end)
-    if ok and not done and l.waited <= 5 then return end
-    pcall(vise.native.call, "MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", l.coll)
-    loading = nil
-end
-local function openWardrobe()
-    if not okUI then return end
-    local rows, acts = {}, {}
-    for i = 1, 3 do
-        table.insert(rows, outfits[i] and ("Wear outfit " .. i) or { text = "Empty " .. i, enabled = false })
-        table.insert(acts, function() wearOutfit(i) end)
-    end
-    for i = 1, 3 do
-        table.insert(rows, "Save as outfit " .. i)
-        table.insert(acts, function() saveOutfit(i) end)
-    end
-    table.insert(rows, "Leave"); table.insert(acts, function() end)
-    local ok, why = GameUI.menu(rows, { on_select = function(index) local f = acts[index]; if f then f() end end })
-    if not ok then say("wardrobe list failed: " .. tostring(why)) end
-end
-
-local function keepPrompts()
-    if not okUI then return end
-    if BED_SPOT and not (bedPrompt and bedPrompt:exists()) then
-        bedPrompt = GameUI.prompt_at(BED_SPOT[1], BED_SPOT[2], BED_SPOT[3], "SLEEP", function() sleep() end)
-    end
-    if WARDROBE_SPOT and not (wardPrompt and wardPrompt:exists()) then
-        wardPrompt = GameUI.prompt_at(WARDROBE_SPOT[1], WARDROBE_SPOT[2], WARDROBE_SPOT[3], "WARDROBE", function() openWardrobe() end)
-    end
-end
-
 -- ---------- probe runner ----------
--- Extracted so it can fire automatically on approach AND be re-run manually (F8) while the
--- player stands right at the room-06 door (the autosave spawn is ~97 m out — too far for door
--- props / boards to stream in, so the auto-probe at spawn sees nothing).
+-- Fires automatically on approach. Discovery is done (PROBE is false in the restore build), but
+-- the machinery stays for re-mining after title updates — stand right at the room-06 door when
+-- running it: the autosave spawn is ~97 m out, too far for door props / boards to stream in.
 local function runProbe(x, y, z)
     say(string.format("probe: player at %.2f, %.2f, %.2f (motel ref %.0f, %.0f)", x, y, z, MOTEL[1], MOTEL[2]))
     -- where the player actually stands (door, reception, parking) is the most informative spot
@@ -544,12 +387,12 @@ local function runProbe(x, y, z)
     enumEntities(SPOTS[3][1], SPOTS[3][2], SPOTS[3][3], 30.0, "door2")
     local n = 0
     for _ in pairs(discovered) do n += 1 end
-    say(string.format("probe: %d interior(s) discovered. Stand at the room 06 door and press F8 to re-probe up close.", n))
+    say(string.format("probe: %d interior(s) discovered.", n))
 end
 
 -- ---------- main tick ----------
 local tick, wasNear, probed = 0, false, false
-say("v0.4.2 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
+say("v0.4.3 loaded (probe " .. tostring(PROBE) .. "). GameUI " .. (okUI and "found" or "NOT found")
     .. ". Walk to the Starlet Motel (Port Gellhorn, ~" .. tostring(MOTEL[1]) .. ", " .. tostring(MOTEL[2])
     .. ") with a post-Chapter-2 save.")
 
@@ -560,26 +403,16 @@ vise.on_tick(function(dt: number)
         vise.log(line)
     end
     if okUI then GameUI.update() end
-    checkKeys()
-    pollLoad(dt)
     if not ENABLED then return end
-    readSave()
     local x, y, z = myPos()
     if not x then return end
-    if pendingProbe then
-        pendingProbe = false
-        if PROBE then
-            runProbe(x, y, z)
-        else
-            say("F8 ignored: this is the restore build (probe off).")
-        end
-    end
     local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
     local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
     if not near then
         if wasNear then
             probed = false
             toldRestored = false -- re-announce if the player comes back (jasons-house resets its told flags here too)
+            boardedSeen, requestedRestored = false, {} -- re-gate and re-request on the next approach
             discovered, setsScanned = {}, {}
         end
         wasNear = false
@@ -595,8 +428,5 @@ vise.on_tick(function(dt: number)
     end
     if PROBE then scanReadySets() end
     restore()
-    if not PROBE then
-        if OWN_MAP_ICON and not blipId then makeBlip() end
-        keepPrompts()
-    end
+    if not PROBE and OWN_MAP_ICON and not blipId then makeBlip() end
 end)
