@@ -1,4 +1,4 @@
--- Starlet Motel safehouse — v0.6.0
+-- Starlet Motel safehouse — v0.7.0
 --
 -- An independent PengVIn/VISE implementation:
 -- after Chapter 2 the Starlet Motel in Port Gellhorn is boarded up and room 06 is lost as a
@@ -10,17 +10,22 @@
 -- The boarded-up look is the lo_int1_01_boarded_windows IPL and the restored look is
 -- lo_int1_01_intact_windows (mined offline from the game's own .#map entries, area lo_int1_01 =
 -- the motel). Near the motel it removes the boarded IPLs, requests the restored ones (once per
--- approach; re-requested whenever the game re-boards the motel, e.g. after a cell reload or a
+-- visit; re-requested whenever the game re-boards the motel, e.g. after a cell reload or a
 -- story mission) and unlocks the doors; it holds off while a story mission is running and only
 -- acts on saves where the boarded-up state is actually present. The VISE log prints a one-time
 -- IPL status readout for verification.
 --
--- v0.6.0 drops the retired discovery-probe and map-icon-fallback code: the discovery pass that
--- mined the IPL names is finished, and the game draws its own safehouse blip once the property
--- is owned. The restore behavior is unchanged from v0.5.0.
+-- v0.7.0: how a "visit" is tracked changed. There is no near/far boolean any more; the tick
+-- accumulates the time spent away from the motel, and coming back after any absence counts as a
+-- fresh visit that re-arms the gate, the per-visit memos (IPL requests, door unlocks) and the
+-- announcement. The "restored" announcement is now driven by a state transition — a cycle that
+-- changes something right after one that didn't — instead of a per-visit flag, so the log stays
+-- quiet while the restore is simply being held in place and speaks again on the next genuine
+-- change. Log lines go straight out (a cycle emits at most a handful of them, and cycles are 60
+-- ticks apart), so no buffering is needed. The restore behavior is otherwise unchanged.
 local ENABLED = true
 
--- ---------- config ----------
+-- ---------- game facts ----------
 -- Verified from the game's realestate table (story000.rpf 98b264c880a63667.rpf/01790436cb326308.zmt):
 -- estate 0x25DAB739, property 0x2BFC1C7D, gameshape RE_StarletMotel; MOTEL is the building centre
 -- of the estate's 7 entity placements in that table.
@@ -31,10 +36,11 @@ local NEAR, CHECK_EVERY = 350.0, 60
 -- list) for the motel area lo_int1_01 (confirmed: it also holds motelroad_01..04 and
 -- cover_prefab_dmg_motel_bathroom_06). The boarded-up look is the lo_int1_01_boarded_windows IPL;
 -- the restored look is lo_int1_01_intact_windows. const_closed/const_open are the shut/open states.
--- The boarded table lists both single- and doubled-area prefixes (the game's .#map entry doubles
--- the area, as in jasons-house's ky_35_ky_35_*); the game's own IPL status readout (VISE log,
--- three sessions) shows the doubled forms never go active, so they only ever act as extra
--- removal candidates in the per-cycle sweep. _lod/_slod are the level-of-detail halves.
+-- The boarded table lists both single- and doubled-area prefixes (the game's .#map entries double
+-- the area name — the same doubling shows up in other areas' IPL names); the game's own IPL status
+-- readout (VISE log, three sessions) shows the doubled forms never go active here, so they only
+-- ever act as extra removal candidates in the per-cycle sweep. _lod/_slod are the level-of-detail
+-- halves.
 local BOARDED_IPLS = { -- boarded-up state (boards/tape/shut): removed when restoring
     "lo_int1_01_boarded_windows", "lo_int1_01_boarded_windows_lod", "lo_int1_01_boarded_windows_slod",
     "lo_int1_01_lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows_lod", "lo_int1_01_lo_int1_01_boarded_windows_slod",
@@ -49,48 +55,104 @@ local RESTORED_IPLS = { -- restored motel state (intact windows / open): request
 }
 local DOOR_NAMES = { "room 06", "reception adjacent door" } -- doors to unlock (game names)
 
--- ---------- native helpers ----------
--- Log lines are buffered and flushed a few per tick (see the on_tick drain) so a
--- burst of restore messages never floods the VISE log in one frame.
-local LOG_PREFIX = "[Starlet Motel] "
-local LOG_FLUSH_PER_TICK = 8 -- max buffered lines on_tick flushes per tick
-local logBuffer = {}
-local function noteMsg(text)
-    logBuffer[#logBuffer + 1] = LOG_PREFIX .. text
-end
-
--- Invoke one game native through the VISE bridge. The native's own return values
--- come back first; the second slot is reserved for an error string, so callers can
--- read (result, err) and treat a nil result as "the call failed".
-local function runNative(nativeName, signature, ...)
-    local didRun, first, second, third = pcall(vise.native.call, nativeName, signature, ...)
-    if didRun then
-        return first, nil, second, third
+-- ---------- native bridge ----------
+-- One call into the game's native table. On success every return value comes back as-is; on
+-- error the call simply yields nothing, so callers treat a nil first value as "no answer".
+local function invoke(nativeName, signature, ...)
+    local ok, first, second, third = pcall(vise.native.call, nativeName, signature, ...)
+    if ok then
+        return first, second, third
     end
-    return nil, first
-end
-
-local function playerPed()
-    return runNative("PLAYER::PLAYER_PED_ID", "->h")
-end
-
-local function playerCoords()
-    local ped = playerPed()
-    if not ped then return nil end
-    local got, px, py, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-    if got and px ~= nil then return px, py, pz end
     return nil
 end
 
--- ---------- restore ----------
-local unlockedDoors = {} -- [doorName] = true — unlock already sent this approach (re-checked after a re-board or leaving)
+-- Player position as (x, y, z), or nil when the player ped or the coords call is unavailable.
+local function playerPosition()
+    local ped = invoke("PLAYER::PLAYER_PED_ID", "->h")
+    if ped == nil then
+        return nil
+    end
+    return invoke("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+end
 
+local function iplActive(name)
+    return invoke("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(name))
+end
+
+local function iplRemove(name)
+    invoke("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(name))
+end
+
+local function iplRequest(name)
+    invoke("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(name))
+end
+
+-- Hold while a story mission is running (vicehustling's drug_map pattern): the story table may be
+-- absent or the call may error — only an explicit true blocks.
+local function missionOwnsScene()
+    local ok, flag = pcall(function()
+        return (vise :: any).story.is_mission_active()
+    end)
+    return ok == true and flag == true
+end
+
+-- ---------- log ----------
+-- One line per event, straight to the VISE log: a restore cycle emits at most a handful of
+-- lines (status, the announcement, door unlocks, mission notices) and cycles are 60 ticks
+-- apart, so no buffering is needed to keep bursts readable.
+local LOG_PREFIX = "[Starlet Motel] "
+local function noteMsg(text)
+    vise.log(LOG_PREFIX .. text)
+end
+
+-- ---------- restore state ----------
+local statusLogged = false
+local boardedSeen = false -- post-Chapter-2 gate: a boarded-windows IPL has been seen active near the
+                          -- motel; the restore actions run only once/after it has, so a pre-Chapter-2
+                          -- save (which never arms those IPLs) is left untouched. Re-armed on a fresh
+                          -- visit or a mission end, so the next approach/mission needs fresh evidence.
+local requestedRestored = {} -- [name] = true — restored IPL already requested this visit; cleared
+                             -- whenever the boarded look returns or a mission ends, so a re-boarded
+                             -- motel gets its intact windows back without leaving the area
+local unlockedDoors = {}     -- [doorName] = true — unlock already sent this visit; cleared whenever
+                             -- the boarded look returns (the doors may have re-locked with it)
+local missionHeld = false
+-- Announcement state: a cycle reports the restore only when it changes something right after a
+-- cycle that didn't (a 0 -> positive transition). That keeps the log to one line per restore
+-- episode with no per-visit flags; it goes back to 0 on a fresh visit (see the tick) so a
+-- re-approach that actually changes something reports again.
+local lastChanges = 0
+
+-- One-time status readout: shows which boarded/intact IPLs the game actually has active (and
+-- which name form resolves) — verification that doesn't depend on the visuals. Includes the
+-- doubled-prefix forms on purpose: the readout from earlier sessions showed they never go
+-- active, but this line settles it in-game from the motel's own side.
+local STATUS_PROBES = {
+    "lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows",
+    "lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows",
+    "lo_int1_01_const_closed", "lo_int1_01_const_open",
+}
+local function logIplStatus()
+    if statusLogged then
+        return
+    end
+    statusLogged = true
+    local parts = {}
+    for _, n in ipairs(STATUS_PROBES) do
+        parts[#parts + 1] = string.format("%s=%s", n:gsub("^lo_int1_01_", ""), tostring(iplActive(n)))
+    end
+    noteMsg("IPL status: " .. table.concat(parts, ", "))
+end
+
+-- Doors: each named door is unlocked at most once per visit. A door that never resolves (a nil,
+-- false or 0 handle) is left for a later cycle; the memo only records a door whose unlock call
+-- actually went through. Each door that gets unlocked logs one line of its own.
 local function unlockDoors()
     for _, name in ipairs(DOOR_NAMES) do
         if not unlockedDoors[name] then
-            local door = runNative("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
-            if door and door ~= false and tonumber(door) ~= 0 then
-                local locked = runNative("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
+            local door = invoke("OBJECT::_GET_DOOR_FROM_HASH", "u64->h", vise.mm3_64(name))
+            if door ~= nil and door ~= false and tonumber(door) ~= 0 then
+                local locked = invoke("OBJECT::_IS_LOCKED_DOOR", "h->b", door)
                 local ok, err = pcall(vise.native.call, "OBJECT::_SET_DOOR_LOCK_STATE", "h,b->", door, false)
                 if ok then
                     unlockedDoors[name] = true
@@ -103,25 +165,50 @@ local function unlockDoors()
     end
 end
 
-local iplStatusLogged = false
-local toldRestored = false -- log "restored" once per approach (jasons-house told-flag pattern); reset when you leave
-local boardedSeen = false -- post-Chapter-2 gate: the boarded-windows IPL has been seen active; act only once/after it has
-local requestedRestored = {} -- [name] = true — restored IPL already requested this approach (no re-request spam);
-                             -- cleared whenever the boarded look returns or a mission ends, so a re-boarded
-                             -- motel gets its intact windows back without leaving the area
-local missionHeld = false
-
--- Hold while a story mission is running (vicehustling's drug_map pattern): the story table may be
--- absent or the call may error — only an explicit true blocks.
-local function missionActive()
-    local s = (vise :: any).story
-    if type(s) ~= "table" or type(s.is_mission_active) ~= "function" then return false end
-    local ok, on = pcall(s.is_mission_active)
-    return ok and on == true
+-- Phase 1 — sweep/sensor: remove every boarded-form IPL that is active. Only the
+-- boarded_windows names latch the gate — const_closed could in principle be active on a
+-- pre-Chapter-2 save (shut windows are that state's normal look), and that must not trigger a
+-- restore: const_closed forms are removed only after the gate has latched. BOARDED_IPLS lists
+-- the boarded_windows names first, so a cycle that first sees the boards latches the gate and
+-- still removes the const_closed forms with it. The game re-arms the boarded look between checks
+-- (its streaming system owns that content), so sweeping every cycle is what keeps the boards off
+-- across cell reloads, fast travel and save loads. Returns the number of removals.
+local function sweepBoarded()
+    local removed = 0
+    for _, name in ipairs(BOARDED_IPLS) do
+        if iplActive(name) == true then
+            if name:find("boarded_windows", 1, true) then
+                boardedSeen = true
+            end
+            if boardedSeen then
+                iplRemove(name)
+                removed += 1
+            end
+        end
+    end
+    return removed
 end
 
-local function restore()
-    if missionActive() then
+-- Phase 2 — requests: ask for each restored IPL at most once per visit (requestedRestored is
+-- cleared whenever the boarded look returns or a mission ends). A request can take a few cycles
+-- to turn the IPL on, and re-requesting a form that is already on its way every cycle would
+-- count as a change and spam the log. A failed probe (nil) is left for a later cycle; only an
+-- explicit false is asked for.
+local function requestIntact()
+    local requested = 0
+    for _, name in ipairs(RESTORED_IPLS) do
+        if not requestedRestored[name] and iplActive(name) == false then
+            iplRequest(name)
+            requestedRestored[name] = true
+            requested += 1
+        end
+    end
+    return requested
+end
+
+-- One restore cycle: mission hold -> (re)gate -> sweep -> requests -> doors -> announce.
+local function restoreCycle()
+    if missionOwnsScene() then
         if not missionHeld then
             missionHeld = true
             noteMsg("a story mission is running — holding the restore until it is over")
@@ -131,106 +218,60 @@ local function restore()
     if missionHeld then
         missionHeld = false
         -- the mission's streaming may have re-boarded the motel or dropped the restored IPLs:
-        -- clear the per-approach memo so the next cycle re-requests whatever is missing
+        -- clear the per-visit memo so the next cycle re-requests whatever is missing. The gate
+        -- and the announcement state are left alone — the player never left, so a held restore
+        -- is not re-announced.
         requestedRestored = {}
         noteMsg("story mission over — resuming the restore")
     end
-    -- one-time status readout so the log shows which boarded/intact IPLs the game actually has
-    -- active (and which name form resolves) — verification that doesn't depend on the visuals.
-    if not iplStatusLogged then
-        iplStatusLogged = true
-        local parts = {}
-        for _, n in ipairs({
-            "lo_int1_01_boarded_windows", "lo_int1_01_lo_int1_01_boarded_windows",
-            "lo_int1_01_intact_windows", "lo_int1_01_lo_int1_01_intact_windows",
-            "lo_int1_01_const_closed", "lo_int1_01_const_open",
-        }) do
-            local on = runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n))
-            table.insert(parts, string.format("%s=%s", n:gsub("^lo_int1_01_", ""), tostring(on)))
-        end
-        noteMsg("IPL status: " .. table.concat(parts, ", "))
-    end
-    local changed = 0
-    -- Post-Chapter-2 gate: the restore actions (IPL requests + door unlocks) run only once a
-    -- boarded-windows IPL has actually been seen active. The game may not have streamed it yet,
-    -- so keep re-checking every cycle until it has. Only the boarded_windows names latch the
-    -- gate — const_closed could in principle be active on a pre-Chapter-2 save (shut windows
-    -- are that state's normal look), and that must not trigger a restore: const_closed forms
-    -- are removed only after the gate has latched. Boarded_windows forms are removed whenever
-    -- they are active — the game re-arms them between checks (its streaming system owns that
-    -- content), so re-removing is what keeps the boards gone across cell reloads / fast travel.
-    local reboarded = false
-    for _, n in ipairs(BOARDED_IPLS) do
-        if runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == true then
-            local isBoards = n:find("boarded_windows", 1, true) ~= nil
-            if isBoards then boardedSeen = true end
-            -- BOARDED_IPLS lists the boarded_windows names first, so a cycle that first sees
-            -- the boards latches the gate and still removes the const_closed forms with it.
-            if isBoards or boardedSeen then
-                runNative("STREAMING::REMOVE_IPL_HASH", "u64->", vise.mm3_64(n))
-                changed += 1
-                reboarded = true
-            end
-        end
-    end
-    if reboarded then
+    logIplStatus()
+    local removed = sweepBoarded()
+    if removed > 0 then
         -- the game re-armed the boarded look while we were nearby (cell reload, fast travel, save
         -- load, mission end): the restored IPLs may have been dropped and the doors re-locked
-        -- with it, so forget the per-approach memo and re-request / re-unlock in this same cycle
+        -- with it, so forget the per-visit memos and re-request / re-unlock in this same cycle
         requestedRestored, unlockedDoors = {}, {}
     end
-    if boardedSeen then
-        -- Request each restored IPL at most once per approach: a request can take a few cycles
-        -- to turn the IPL on, and re-requesting a form that is already on its way every cycle
-        -- would count as a change and spam the log. The memo is cleared above whenever the
-        -- boarded look returns, so a re-boarded motel is re-restored without the player having
-        -- to leave and re-enter the radius.
-        for _, n in ipairs(RESTORED_IPLS) do
-            if not requestedRestored[n] and runNative("STREAMING::IS_IPL_ACTIVE_HASH", "u64->b", vise.mm3_64(n)) == false then
-                runNative("STREAMING::REQUEST_IPL_HASH", "u64->", vise.mm3_64(n))
-                requestedRestored[n] = true
-                changed += 1
-            end
-        end
-        unlockDoors()
+    if not boardedSeen then
+        return -- pre-Chapter-2 gate: no restore actions until the boarded look has actually been seen
     end
-    -- Log once per approach, then stay quiet while re-asserting. This mirrors jasons-house's
-    -- toldOutside/toldInside flags so the log isn't spammed every 60 ticks.
-    if changed > 0 and not toldRestored then
-        noteMsg(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changed))
-        toldRestored = true
+    local changes = removed + requestIntact()
+    unlockDoors()
+    if changes > 0 and lastChanges == 0 then
+        noteMsg(string.format("restored the motel (%d change(s)); re-asserting quietly while you're nearby", changes))
     end
+    lastChanges = changes
 end
 
 -- ---------- main tick ----------
-local tick, wasNear = 0, false
-noteMsg(string.format("v0.6.0 loaded. Walk to the Starlet Motel (Port Gellhorn, ~%.0f, %.0f) "
+-- Visit tracking: rather than flipping a near/far boolean, the tick integrates the time spent
+-- away from the motel into awayTime. Coming back after any absence (awayTime > 0) is a fresh
+-- visit: re-arm the gate, the per-visit memos and the announcement state, so the next cycle acts
+-- on fresh evidence and reports again. While the player stays nearby awayTime stays 0, so
+-- nothing is re-armed and the held restore stays quiet.
+local ticksNear, awayTime = 0, 0
+noteMsg(string.format("v0.7.0 loaded. Walk to the Starlet Motel (Port Gellhorn, ~%.0f, %.0f) "
     .. "with a post-Chapter-2 save.", MOTEL[1], MOTEL[2]))
 
 vise.on_tick(function(dt: number)
-    -- flush the buffered log lines (noteMsg) a few per tick so bursts stay readable
-    local flushed = 0
-    while flushed < LOG_FLUSH_PER_TICK and #logBuffer > 0 do
-        vise.log(table.remove(logBuffer, 1))
-        flushed += 1
-    end
     if not ENABLED then return end
-    local x, y, z = playerCoords()
+    local x, y, z = playerPosition()
     if not x then return end
     local dx, dy, dz = x - MOTEL[1], y - MOTEL[2], z - MOTEL[3]
-    local near = dx * dx + dy * dy + dz * dz <= NEAR * NEAR
-    if not near then
-        if wasNear then
-                toldRestored = false -- re-announce if the player comes back (jasons-house resets its told flags here too)
-            boardedSeen, requestedRestored = false, {} -- re-gate and re-request on the next approach
-            unlockedDoors = {} -- doors get re-checked on the next approach too
-            end
-        wasNear = false
+    if dx * dx + dy * dy + dz * dz > NEAR * NEAR then
+        awayTime += dt
+        ticksNear = 0
         return
     end
-    wasNear = true
-    tick += 1
-    if tick < CHECK_EVERY then return end
-    tick = 0
-    restore()
+    if awayTime > 0 then
+        -- fresh visit: re-gate, re-request, re-unlock and re-arm the announcement
+        boardedSeen, requestedRestored, unlockedDoors = false, {}, {}
+        lastChanges = 0
+        awayTime = 0
+    end
+    ticksNear += 1
+    if ticksNear >= CHECK_EVERY then
+        ticksNear = 0
+        restoreCycle()
+    end
 end)
